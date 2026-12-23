@@ -1,0 +1,323 @@
+//! Core RFC 8555 ACME v2 data structures, limits, key types, and challenge hooks.
+
+import crypto
+
+/// Hard budgets controlling untrusted ACME server responses and retry/polling loops.
+pub struct AcmeLimits {
+	pub maxResponseBytes: I64 = 1048576
+	pub maxNonceRetries: I64 = 3
+	pub maxPollAttempts: I64 = 30
+}
+
+def AcmeLimits {
+	/// Returns default RFC 8555 safety limits (`1 MiB`, `3` nonce retries, `30` polls).
+	pub fun Default() -> AcmeLimits {
+		AcmeLimits{}
+	}
+
+	/// Validates that all budget fields are strictly positive.
+	pub fun Validate(self) -> Unit ! AcmeError {
+		if self.maxResponseBytes <= 0 {
+			return .Err(AcmeError.New(.LimitExceeded, "maxResponseBytes must be positive"))
+		}
+		if self.maxNonceRetries < 0 || self.maxNonceRetries > 3 {
+			return .Err(AcmeError.New(.LimitExceeded, "maxNonceRetries must be in 0..=3"))
+		}
+		if self.maxPollAttempts <= 0 {
+			return .Err(AcmeError.New(.LimitExceeded, "maxPollAttempts must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Parsed RFC 8555 §7.1.1 Directory resource URLs.
+pub struct AcmeDirectory {
+	pub newNonce: String
+	pub newAccount: String
+	pub newOrder: String
+	pub revokeCert: String = ""
+	pub keyChange: String = ""
+	pub newAuthz: String = ""
+}
+
+/// Supported JWS signing algorithms for ACME account keys.
+pub enum AcmeKeyAlg {
+	EdDSA
+	ES256
+}
+
+def AcmeKeyAlg: Eq {
+	/// Returns true when both signing algorithms match.
+	pub fun Eq(self, other: AcmeKeyAlg) -> Bool {
+		match self {
+			.EdDSA => match other {
+				.EdDSA => true
+				_ => false
+			}
+			.ES256 => match other {
+				.ES256 => true
+				_ => false
+			}
+		}
+	}
+}
+
+def AcmeKeyAlg: ToString {
+	/// Returns the RFC 7518 JWS `"alg"` header value (`"EdDSA"` or `"ES256"`).
+	pub fun ToString(self) -> String {
+		match self {
+			.EdDSA => "EdDSA"
+			.ES256 => "ES256"
+		}
+	}
+}
+
+/// Account signing key supporting native `EdDSA` (Ed25519) and callback-backed `ES256` (P-256).
+///
+/// For `ES256`, `signFn` receives the ASCII signing input (`protectedB64.payloadB64`)
+/// and must return the 64-byte raw IEEE P1363 signature (`r || s`).
+pub struct AcmeAccountKey {
+	pub alg: AcmeKeyAlg
+	/// 32-byte Ed25519 seed (for `EdDSA`).
+	pub ed25519Seed: List[U8] = []
+	/// 32-byte Ed25519 public key (for `EdDSA`).
+	pub ed25519Public: List[U8] = []
+	/// 32-byte P-256 affine `x` coordinate (for `ES256`).
+	pub p256X: List[U8] = []
+	/// 32-byte P-256 affine `y` coordinate (for `ES256`).
+	pub p256Y: List[U8] = []
+	/// External signer callback (for `ES256`; must return 64-byte `r || s`).
+	pub signFn: (Slice[U8]) -> List[U8] ! String = (input: Slice[U8]) => {
+		_ = input.Len()
+		.Err("no ES256 signer configured")
+	}
+}
+
+def AcmeAccountKey {
+	/// Constructs an `EdDSA` account key from a 32-byte Ed25519 seed.
+	pub fun FromEd25519Seed(seed32: List[U8]) -> AcmeAccountKey ! AcmeError {
+		let kp = match crypto.Ed25519KeyPairFromSeed(seed32) {
+			.Ok(k) => k
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid Ed25519 account seed: " + e))
+		}
+		.Ok(AcmeAccountKey{ alg: .EdDSA; ed25519Seed: seed32; ed25519Public: kp.publicKey })
+	}
+
+	/// Constructs an `EdDSA` account key from an existing `crypto.Ed25519KeyPair`.
+	pub fun FromEd25519KeyPair(kp: crypto.Ed25519KeyPair) -> AcmeAccountKey ! AcmeError {
+		if kp.seed.Len() != 32 || kp.publicKey.Len() != 32 {
+			return .Err(AcmeError.New(.Protocol, "invalid Ed25519 key pair length"))
+		}
+		.Ok(AcmeAccountKey{ alg: .EdDSA; ed25519Seed: kp.seed; ed25519Public: kp.publicKey })
+	}
+
+	/// Constructs an `ES256` (P-256) account key backed by an external signing callback.
+	pub fun FromEs256Callback(x32: List[U8], y32: List[U8], signFn: (Slice[U8]) -> List[U8] ! String) -> AcmeAccountKey ! AcmeError {
+		if x32.Len() != 32 || y32.Len() != 32 {
+			return .Err(AcmeError.New(.Protocol, "P-256 JWK coordinates x and y must be 32 bytes each"))
+		}
+		.Ok(AcmeAccountKey{
+			alg: .ES256
+			p256X: x32
+			p256Y: y32
+			signFn: signFn
+		})
+	}
+
+	/// Generates a fresh random `EdDSA` (Ed25519) account key using the OS CSPRNG.
+	pub fun GenerateEd25519() -> AcmeAccountKey ! AcmeError {
+		let kp = match crypto.Ed25519GenerateKey() {
+			.Ok(k) => k
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate Ed25519 account key: " + e))
+		}
+		AcmeAccountKey.FromEd25519KeyPair(kp)
+	}
+}
+
+/// Registered ACME account metadata returned by `EnsureAccount`.
+pub struct AcmeAccount {
+	pub url: String
+	pub status: String
+	pub contact: List[String] = []
+	pub ordersUrl: String = ""
+}
+
+/// RFC 8555 identifier (`"dns"` or `"ip"`).
+pub struct AcmeIdentifier {
+	pub kind: String
+	pub value: String
+}
+
+/// Supported ACME challenge types (`HTTP-01` and `DNS-01`).
+pub enum AcmeChallengeType {
+	Http01
+	Dns01
+}
+
+def AcmeChallengeType: Eq {
+	/// Returns true when both challenge types are identical.
+	pub fun Eq(self, other: AcmeChallengeType) -> Bool {
+		match self {
+			.Http01 => match other {
+				.Http01 => true
+				_ => false
+			}
+			.Dns01 => match other {
+				.Dns01 => true
+				_ => false
+			}
+		}
+	}
+}
+
+def AcmeChallengeType: ToString {
+	/// Returns the RFC 8555 wire challenge type (`"http-01"` or `"dns-01"`).
+	pub fun ToString(self) -> String {
+		match self {
+			.Http01 => "http-01"
+			.Dns01 => "dns-01"
+		}
+	}
+}
+
+/// RFC 8555 challenge descriptor inside an authorization object.
+pub struct AcmeChallenge {
+	pub challengeType: String
+	pub url: String
+	pub status: String
+	pub token: String
+	pub errorDetail: String = ""
+}
+
+/// RFC 8555 authorization object associated with an order identifier.
+pub struct AcmeAuthorization {
+	pub url: String
+	pub identifier: AcmeIdentifier
+	pub status: String
+	pub expires: String = ""
+	pub wildcard: Bool = false
+	pub challenges: List[AcmeChallenge] = []
+}
+
+/// RFC 8555 §7.1.6 order status enumeration.
+pub enum AcmeOrderStatus {
+	Pending
+	Ready
+	Processing
+	Valid
+	Invalid
+}
+
+def AcmeOrderStatus: Eq {
+	/// Returns true when both statuses match.
+	pub fun Eq(self, other: AcmeOrderStatus) -> Bool {
+		match self {
+			.Pending => match other {
+				.Pending => true
+				_ => false
+			}
+			.Ready => match other {
+				.Ready => true
+				_ => false
+			}
+			.Processing => match other {
+				.Processing => true
+				_ => false
+			}
+			.Valid => match other {
+				.Valid => true
+				_ => false
+			}
+			.Invalid => match other {
+				.Invalid => true
+				_ => false
+			}
+		}
+	}
+}
+
+def AcmeOrderStatus: ToString {
+	/// Returns the RFC 8555 wire status string.
+	pub fun ToString(self) -> String {
+		match self {
+			.Pending => "pending"
+			.Ready => "ready"
+			.Processing => "processing"
+			.Valid => "valid"
+			.Invalid => "invalid"
+		}
+	}
+}
+
+/// Parsed RFC 8555 order object.
+pub struct AcmeOrder {
+	pub url: String
+	pub status: AcmeOrderStatus
+	pub expires: String = ""
+	pub identifiers: List[AcmeIdentifier] = []
+	pub authorizations: List[String] = []
+	pub finalizeUrl: String = ""
+	pub certificateUrl: String = ""
+	pub errorDetail: String = ""
+}
+
+/// Parsed RFC 7807 ACME problem document.
+pub struct AcmeProblem {
+	pub status: I64 = 0
+	pub problemType: String = ""
+	pub detail: String = ""
+}
+
+/// Pluggable challenge fulfillment hook invoked OUTSIDE any internal mutex lock (P8).
+///
+/// For `http-01`, `value` is the `keyAuthorization` string to serve at
+/// `http://<domain>/.well-known/acme-challenge/<token>`.
+/// For `dns-01`, `value` is the base64url(SHA-256(`keyAuthorization`)) TXT value
+/// to publish at `_acme-challenge.<domain>`.
+pub struct ChallengeHook {
+	pub challengeType: AcmeChallengeType = .Http01
+	pub present: (AcmeChallengeType, String, String, String) -> Unit ! String = (ct: AcmeChallengeType, domain: String, token: String, value: String) => {
+		_ = ct.ToString() + domain + token + value
+		.Err("no challenge present hook configured")
+	}
+	pub cleanup: (AcmeChallengeType, String, String) -> Unit = (ct: AcmeChallengeType, domain: String, token: String) => {
+		_ = ct.ToString() + domain + token
+	}
+}
+
+/// Issued certificate chain bundle validated against the requested domains.
+pub struct AcmeCertificate {
+	pub orderUrl: String
+	pub certificateUrl: String
+	pub certChainPem: String
+	pub leafDer: List[U8]
+	pub notBeforeSec: I64
+	pub notAfterSec: I64
+	pub sanDns: List[String]
+	pub sanIps: List[String]
+	pub privateKeySeed: List[U8] = []
+}
+
+/// Configuration options for `AcmeClient.New`.
+pub struct AcmeClientOptions {
+	pub contact: List[String] = []
+	pub termsOfServiceAgreed: Bool = true
+	pub limits: AcmeLimits = AcmeLimits{}
+	pub pollIntervalMs: I64 = 200
+	pub connectTimeoutMs: I64 = 10000
+	pub ioTimeoutMs: I64 = 15000
+	pub userAgent: String = "lin-acme/0.1.0"
+	pub customRootCasPem: String = ""
+	pub insecureSkipVerify: Bool = false
+	/// Allows plain `http://` directory/endpoint URLs ONLY on loopback hosts (`127.0.0.1`, `[::1]`, `localhost`) for testing.
+	pub allowLoopbackHttp: Bool = false
+	/// Overrides current Unix epoch seconds (`<= 0` uses system clock) for deterministic certificate validity checks.
+	pub nowUnixSec: I64 = 0
+}
+
+def AcmeClientOptions {
+	/// Returns secure default ACME client options (`https://` enforced, TLS verification enabled).
+	pub fun Default() -> AcmeClientOptions {
+		AcmeClientOptions{}
+	}
+}

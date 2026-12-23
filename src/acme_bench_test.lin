@@ -1,0 +1,141 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import crypto
+import std.testing
+
+fun BenchSeed(tag: U8) -> List[U8] {
+	let seed = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		seed.Push((i * 11 + tag as I64 * 19 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	seed
+}
+
+fun BenchCertPem(domain: String, tag: U8) -> String {
+	let kp = match crypto.Ed25519KeyPairFromSeed(BenchSeed(tag)) {
+		.Ok(k) => k
+		.Err(e) => panic e
+	}
+	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let serial: List[U8] = [0x01u8, 0x04u8, 0x07u8, tag]
+	let sans: List[String] = [domain, "www." + domain]
+	let der = match asn1.BuildSelfSignedCertDer(domain, "Lin Bench CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
+		let msg = List[U8].WithCapacity(tbs.Len())
+		msg.AppendSlice(tbs)
+		crypto.Ed25519Sign(kp.seed, msg)
+	}) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	asn1.EncodePem("CERTIFICATE", der.AsSlice())
+}
+
+@Bench
+fun BenchBuildAcmeJws(b: ^testing.Bench) {
+	let acct = match AcmeAccountKey.FromEd25519Seed(BenchSeed(1u8)) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let urls: List[String] = ["https://acme.example/new-order", "https://acme.example/order/1", "https://acme.example/authz/2", "https://acme.example/chall/3"]
+	let nonces: List[String] = ["nonce-aaa-111", "nonce-bbb-222", "nonce-ccc-333", "nonce-ddd-444"]
+	let payloads: List[String] = ["{\"identifiers\":[{\"type\":\"dns\",\"value\":\"a.example.com\"}]}", "", "{}", "{\"csr\":\"AAEC\"}"]
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let p = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match BuildAcmeJwsWithKid(acct, "https://acme.example/acct/99", nonces[p], urls[p], payloads[p]) {
+			.Ok(jws) => {
+				let n = jws.Len()
+				sink.Set(0, sink[0] + n)
+				b.Keep(n)
+			}
+			.Err(e) => panic ("bench BuildAcmeJws: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench BuildAcmeJws sink empty"
+	}
+}
+
+@Bench
+fun BenchComputeDns01Txt(b: ^testing.Bench) {
+	let keyAuths: List[String] = ["evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA.nP1L81e_example_thumb_01", "abc123DEF456ghi789JKL012mno345PQR678stu901V.nP1L81e_example_thumb_02", "tok_xyz_0987654321_abcdefghij_KLMNOPQRSTUV.nP1L81e_example_thumb_03", "z9y8x7w6v5u4t3s2r1q0_acme_dns01_bench_tok4.nP1L81e_example_thumb_04"]
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let p = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		let txt = ComputeDns01Txt(keyAuths[p])
+		let n = txt.Len() + txt.ByteAt(0) as I64
+		sink.Set(0, sink[0] + n)
+		b.Keep(n)
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ComputeDns01Txt sink empty"
+	}
+}
+
+@Bench
+fun BenchBuildCsrDer(b: ^testing.Bench) {
+	let kp = match crypto.Ed25519KeyPairFromSeed(BenchSeed(2u8)) {
+		.Ok(k) => k
+		.Err(e) => panic e
+	}
+	let domainSets: List[List[String]] = [["a.example.com", "www.a.example.com"], ["b.example.com", "api.b.example.com"], ["c.example.com", "cdn.c.example.com"], ["d.example.com", "app.d.example.com"]]
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let p = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match BuildEd25519CsrDer(domainSets[p], kp) {
+			.Ok(der) => {
+				let n = der.Len()
+				sink.Set(0, sink[0] + n)
+				b.Keep(n)
+			}
+			.Err(e) => panic ("bench BuildCsrDer: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench BuildCsrDer sink empty"
+	}
+}
+
+@Bench
+fun BenchParseCertChain(b: ^testing.Bench) {
+	let leaf0 = BenchCertPem("s0.example.com", 10u8)
+	let leaf1 = BenchCertPem("s1.example.com", 11u8)
+	let leaf2 = BenchCertPem("s2.example.com", 12u8)
+	let leaf3 = BenchCertPem("s3.example.com", 13u8)
+	let inter = BenchCertPem("ca.example.com", 14u8)
+	let chains: List[String] = [leaf0 + inter, leaf1 + inter, leaf2 + inter, leaf3 + inter]
+	let domains: List[List[String]] = [["s0.example.com"], ["s1.example.com"], ["s2.example.com"], ["s3.example.com"]]
+	let idx: List[I64] = [0]
+	let sink: List[I64] = [0]
+	b.Iter(() => {
+		let p = idx[0] % 4
+		idx.Set(0, idx[0] + 1)
+		match ParseAndValidateCertChain(chains[p], domains[p], 1770000000, 1048576) {
+			.Ok(s) => {
+				let n = s.subjectCn.Len() + s.sanDns.Len()
+				sink.Set(0, sink[0] + n)
+				b.Keep(n)
+			}
+			.Err(e) => panic ("bench ParseCertChain: " + e.ToString())
+		}
+	})
+	b.Keep(sink[0])
+	if sink[0] <= 0 {
+		panic "bench ParseCertChain sink empty"
+	}
+}

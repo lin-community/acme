@@ -1,0 +1,548 @@
+//! Target-gated (`BuildTarget.HAS_NET`) RFC 8555 ACME v2 HTTP/HTTPS client driver.
+//!
+//! All `ChallengeHook` (`present`/`cleanup`) callbacks and network requests execute
+//! strictly OUTSIDE the internal `Channel[Bool]` state lock (P8 / C4).
+
+@file:When(BuildTarget.HAS_NET)
+
+import asn1
+import crypto
+import grove.err
+import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
+import std.time
+
+struct AcmeMutableState {
+	loadedDirectory: Bool = false
+	directory: AcmeDirectory = AcmeDirectory{ newNonce: ""; newAccount: ""; newOrder: "" }
+	accountUrl: String = ""
+	accountStatus: String = ""
+	accountOrdersUrl: String = ""
+	nonces: List[String] = []
+}
+
+/// RFC 8555 ACME v2 client with automatic `Replay-Nonce` management, `badNonce` retries
+/// (capped at 3), strict `jwk`/`kid` JWS switching, and lock-free challenge callbacks (P8).
+pub struct AcmeClient {
+	directoryUrl: String
+	accountKey: AcmeAccountKey
+	thumbprint: String
+	opts: AcmeClientOptions
+	httpClient: gh.Client
+	lock: Channel[Bool]
+	state: ^AcmeMutableState
+}
+
+fun MapGroveError(e: err.GroveError) -> AcmeError {
+	match e.kind {
+		.LimitExceeded => AcmeError.New(.LimitExceeded, e.message)
+		.Tls => AcmeError.New(.Tls, e.message)
+		.InvalidInput => AcmeError.New(.InvalidUrl, e.message)
+		.InvalidConfig => AcmeError.New(.InvalidUrl, e.message)
+		.Parse => AcmeError.New(.Protocol, e.message)
+		.Http => AcmeError.New(.Protocol, e.message)
+		_ => AcmeError.New(.Network, e.message)
+	}
+}
+
+fun StringToBytes(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+def AcmeClient {
+	/// Constructs a new `AcmeClient` after validating `directoryUrl` and limits.
+	///
+	/// Enforces `https://` by default (unless `opts.allowLoopbackHttp` is true AND
+	/// the host is loopback `127.0.0.1` / `localhost` / `::1`).
+	pub fun New(directoryUrl: String, accountKey: AcmeAccountKey, opts: AcmeClientOptions) -> AcmeClient ! AcmeError {
+		match opts.limits.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		match ValidateAcmeUrl(directoryUrl, opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let thumbprint = match ComputeJwkThumbprint(accountKey) {
+			.Ok(t) => t
+			.Err(e) => return .Err(e)
+		}
+		let httpOpts = gh.ClientOptions{
+			userAgent: opts.userAgent
+			connectTimeoutMs: opts.connectTimeoutMs
+			ioTimeoutMs: opts.ioTimeoutMs
+			maxResponseBytes: opts.limits.maxResponseBytes
+			followRedirects: false
+			autoDecompress: false
+			maxRetries: 0
+			customRootCasPem: opts.customRootCasPem
+			insecureSkipVerify: opts.insecureSkipVerify
+			pool: gh.PoolOptions{ enabled: false }
+		}
+		let hc = match gh.Client.New(httpOpts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		let lock: Channel[Bool] = Channel[Bool].New(1)
+		match lock <- true {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		let st = box AcmeMutableState{}
+		.Ok(AcmeClient{
+			directoryUrl: directoryUrl
+			accountKey: accountKey
+			thumbprint: thumbprint
+			opts: opts
+			httpClient: hc
+			lock: lock
+			state: st
+		})
+	}
+
+	/// Returns the RFC 7638 SHA-256 thumbprint of the account key.
+	pub fun Thumbprint(self) -> String {
+		self.thumbprint
+	}
+
+	/// Returns the cached account URL (`kid`), or `""` before `EnsureAccount` completes.
+	pub fun AccountUrl(self) -> String {
+		self.AcquireLock()
+		let url = (*self.state).accountUrl
+		self.ReleaseLock()
+		url
+	}
+
+	/// Returns the cached ACME directory metadata (empty fields if not yet fetched).
+	pub fun Directory(self) -> AcmeDirectory {
+		self.AcquireLock()
+		let dir = (*self.state).directory
+		self.ReleaseLock()
+		dir
+	}
+
+	/// Closes idle HTTP resources held by this client.
+	pub fun Close(self) {
+		self.httpClient.CloseIdleConnections()
+	}
+
+	fun AcquireLock(self) {
+		_ = <-self.lock
+	}
+
+	fun ReleaseLock(self) {
+		match self.lock <- true {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+	}
+
+	fun SaveNonce(self, resp: gh.Response) {
+		match resp.Header("Replay-Nonce") {
+			.Some(n) => {
+				if n.Len() > 0 && n.Len() <= 1024 {
+					self.AcquireLock()
+					if (*self.state).nonces.Len() < 16 {
+						(*self.state).nonces.Push(n)
+					}
+					self.ReleaseLock()
+				}
+			}
+			.None => {}
+		}
+	}
+
+	fun PopCachedNonce(self) -> String {
+		self.AcquireLock()
+		var out = ""
+		if (*self.state).nonces.Len() > 0 {
+			match (*self.state).nonces.Pop() {
+				.Some(n) => {
+					out = n
+				}
+				.None => {}
+			}
+		}
+		self.ReleaseLock()
+		out
+	}
+
+	fun CheckResponseSize(self, resp: gh.Response) -> Unit ! AcmeError {
+		if resp.body.Len() > self.opts.limits.maxResponseBytes {
+			return .Err(AcmeError.New(.LimitExceeded, "ACME response exceeds maxResponseBytes"))
+		}
+		.Ok(.())
+	}
+
+	fun EnsureDirectory(self) -> AcmeDirectory ! AcmeError {
+		self.AcquireLock()
+		let loaded = (*self.state).loadedDirectory
+		let cached = (*self.state).directory
+		self.ReleaseLock()
+		if loaded { return .Ok(cached) }
+		// Network I/O strictly outside lock.
+		let resp = match self.httpClient.Request("GET", self.directoryUrl).Header("Accept", "application/json").Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		match self.CheckResponseSize(resp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		self.SaveNonce(resp)
+		if !resp.Ok() { return .Err(ErrorFromProblem(resp.status, resp.Text())) }
+		let dir = match ParseDirectory(resp.Text(), self.opts.limits.maxResponseBytes, self.opts.allowLoopbackHttp) {
+			.Ok(d) => d
+			.Err(e) => return .Err(e)
+		}
+		self.AcquireLock()
+		(*self.state).directory = dir
+		(*self.state).loadedDirectory = true
+		self.ReleaseLock()
+		.Ok(dir)
+	}
+
+	fun FetchNonce(self, newNonceUrl: String) -> String ! AcmeError {
+		match ValidateAcmeUrl(newNonceUrl, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let resp = match self.httpClient.Request("HEAD", newNonceUrl).Send() {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapGroveError(e))
+		}
+		if !resp.Ok() && resp.status != 204 {
+			return .Err(ErrorFromProblem(resp.status, resp.Text()))
+		}
+		match resp.Header("Replay-Nonce") {
+			.Some(n) => {
+				if n.Len() == 0 {
+					return .Err(AcmeError.New(.BadNonce, "ACME newNonce response contained empty Replay-Nonce"))
+				}
+				.Ok(n)
+			}
+			.None => .Err(AcmeError.New(.BadNonce, "ACME newNonce response missing Replay-Nonce header"))
+		}
+	}
+
+	fun NextNonce(self, newNonceUrl: String) -> String ! AcmeError {
+		let cached = self.PopCachedNonce()
+		if cached.Len() > 0 { return .Ok(cached) }
+		self.FetchNonce(newNonceUrl)
+	}
+
+	fun SignedPost(self, newNonceUrl: String, url: String, payloadJson: String, useJwk: Bool, kid: String, accept: String) -> gh.Response ! AcmeError {
+		match ValidateAcmeUrl(url, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let maxRetries = self.opts.limits.maxNonceRetries
+		var attempt: I64 = 0
+		for attempt <= maxRetries {
+			let nonce = match self.NextNonce(newNonceUrl) {
+				.Ok(n) => n
+				.Err(e) => return .Err(e)
+			}
+			let jws = if useJwk {
+				match BuildAcmeJwsWithJwk(self.accountKey, nonce, url, payloadJson) {
+					.Ok(s) => s
+					.Err(e) => return .Err(e)
+				}
+			} else {
+				match BuildAcmeJwsWithKid(self.accountKey, kid, nonce, url, payloadJson) {
+					.Ok(s) => s
+					.Err(e) => return .Err(e)
+				}
+			}
+			let req = self.httpClient.Request("POST", url).Header("Accept", accept).BytesBody("application/jose+json", StringToBytes(jws))
+			let resp = match req.Send() {
+				.Ok(r) => r
+				.Err(e) => return .Err(MapGroveError(e))
+			}
+			match self.CheckResponseSize(resp) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			self.SaveNonce(resp)
+			if resp.Ok() { return .Ok(resp) }
+			let acmeErr = ErrorFromProblem(resp.status, resp.Text())
+			if acmeErr.IsBadNonce() && attempt < maxRetries {
+				attempt += 1
+				continue
+			}
+			return .Err(acmeErr)
+		}
+		.Err(AcmeError.New(.BadNonce, "exceeded maximum badNonce retries"))
+	}
+
+	/// Ensures an ACME account is registered for `accountKey` and caches its `kid` URL.
+	///
+	/// Uses `jwk` (never `kid`) for the `newAccount` JWS per RFC 8555 §6.2.
+	pub fun EnsureAccount(var self) -> AcmeAccount ! AcmeError {
+		self.AcquireLock()
+		let existingUrl = (*self.state).accountUrl
+		let existingStatus = (*self.state).accountStatus
+		let existingOrders = (*self.state).accountOrdersUrl
+		self.ReleaseLock()
+		if existingUrl.Len() > 0 {
+			return .Ok(AcmeAccount{
+				url: existingUrl
+				status: existingStatus
+				contact: self.opts.contact
+				ordersUrl: existingOrders
+			})
+		}
+		let dir = match self.EnsureDirectory() {
+			.Ok(d) => d
+			.Err(e) => return .Err(e)
+		}
+		let payload = BuildNewAccountPayload(self.opts.contact, self.opts.termsOfServiceAgreed, false)
+		let resp = match self.SignedPost(dir.newNonce, dir.newAccount, payload, true, "", "application/json") {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let acctUrl = match resp.Header("Location") {
+			.Some(loc) => loc
+			.None => return .Err(AcmeError.New(.Protocol, "ACME newAccount response missing Location header"))
+		}
+		match ValidateAcmeUrl(acctUrl, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		var status = "valid"
+		var ordersUrl = ""
+		match ParseAcmeJson(resp.Text(), self.opts.limits.maxResponseBytes) {
+			.Ok(v) => match v {
+				.Obj(obj) => {
+					let st = OptionalStrField(obj, "status")
+					if st.Len() > 0 {
+						status = st
+					}
+					ordersUrl = OptionalStrField(obj, "orders")
+				}
+				_ => {}
+			}
+			.Err(_) => {}
+		}
+		self.AcquireLock()
+		(*self.state).accountUrl = acctUrl
+		(*self.state).accountStatus = status
+		(*self.state).accountOrdersUrl = ordersUrl
+		self.ReleaseLock()
+		.Ok(AcmeAccount{
+			url: acctUrl
+			status: status
+			contact: self.opts.contact
+			ordersUrl: ordersUrl
+		})
+	}
+
+	fun WaitBetweenPolls(self) {
+		if self.opts.pollIntervalMs > 0 {
+			time.Sleep(time.Duration.FromMillis(self.opts.pollIntervalMs))
+		}
+	}
+
+	fun FulfillAuthorization(self, dir: AcmeDirectory, kid: String, authzUrl: String, hook: ChallengeHook) -> Unit ! AcmeError {
+		match ValidateAcmeUrl(authzUrl, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let getResp = match self.SignedPost(dir.newNonce, authzUrl, "", false, kid, "application/json") {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let authz = match ParseAuthorizationResponse(getResp.Text(), authzUrl, self.opts.limits.maxResponseBytes) {
+			.Ok(a) => a
+			.Err(e) => return .Err(e)
+		}
+		if authz.status == "valid" { return .Ok(.()) }
+		if authz.status == "invalid" {
+			return .Err(AcmeError.New(.ChallengeFailed, "authorization already invalid for " + authz.identifier.value))
+		}
+		let ch = match SelectChallenge(authz, hook.challengeType) {
+			.Ok(c) => c
+			.Err(e) => return .Err(e)
+		}
+		match ValidateAcmeUrl(ch.url, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		let keyAuth = ComputeKeyAuthorization(ch.token, self.thumbprint)
+		let challengeValue = match hook.challengeType {
+			.Http01 => keyAuth
+			.Dns01 => ComputeDns01Txt(keyAuth)
+		}
+		// P8: invoke external challenge present hook strictly outside any mutex lock.
+		match hook.present(hook.challengeType, authz.identifier.value, ch.token, challengeValue) {
+			.Ok(_) => {}
+			.Err(msg) => return .Err(AcmeError.New(.ChallengeFailed, "challenge present hook failed: " + msg))
+		}
+		// Trigger server verification; always run cleanup outside lock on every exit path.
+		let trigRes = self.SignedPost(dir.newNonce, ch.url, "{}", false, kid, "application/json")
+		match trigRes {
+			.Ok(_) => {}
+			.Err(e) => {
+				hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+				return .Err(e)
+			}
+		}
+		var poll: I64 = 0
+		for poll < self.opts.limits.maxPollAttempts {
+			let pResp = match self.SignedPost(dir.newNonce, authzUrl, "", false, kid, "application/json") {
+				.Ok(r) => r
+				.Err(e) => {
+					hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+					return .Err(e)
+				}
+			}
+			let cur = match ParseAuthorizationResponse(pResp.Text(), authzUrl, self.opts.limits.maxResponseBytes) {
+				.Ok(a) => a
+				.Err(e) => {
+					hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+					return .Err(e)
+				}
+			}
+			if cur.status == "valid" {
+				hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+				return .Ok(.())
+			}
+			if cur.status == "invalid" {
+				hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+				return .Err(AcmeError.New(.ChallengeFailed, "authorization failed for " + authz.identifier.value))
+			}
+			poll += 1
+			if poll < self.opts.limits.maxPollAttempts {
+				self.WaitBetweenPolls()
+			}
+		}
+		hook.cleanup(hook.challengeType, authz.identifier.value, ch.token)
+		.Err(AcmeError.New(.ChallengeFailed, "timed out polling authorization for " + authz.identifier.value))
+	}
+
+	/// Runs the full RFC 8555 issuance flow using a freshly generated Ed25519 certificate key.
+	pub fun RequestCertificate(var self, domains: List[String], hook: ChallengeHook) -> AcmeCertificate ! AcmeError {
+		let certKp = match crypto.Ed25519GenerateKey() {
+			.Ok(k) => k
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate certificate Ed25519 key: " + e))
+		}
+		let csrDer = match BuildEd25519CsrDer(domains, certKp) {
+			.Ok(d) => d
+			.Err(e) => return .Err(e)
+		}
+		match self.RequestCertificateWithCsr(domains, hook, csrDer) {
+			.Ok(cert) => {
+				.Ok(AcmeCertificate{
+					orderUrl: cert.orderUrl
+					certificateUrl: cert.certificateUrl
+					certChainPem: cert.certChainPem
+					leafDer: cert.leafDer
+					notBeforeSec: cert.notBeforeSec
+					notAfterSec: cert.notAfterSec
+					sanDns: cert.sanDns
+					sanIps: cert.sanIps
+					privateKeySeed: certKp.seed
+				})
+			}
+			.Err(e) => .Err(e)
+		}
+	}
+
+	/// Runs the full RFC 8555 issuance flow with a caller-supplied DER-encoded PKCS#10 CSR.
+	pub fun RequestCertificateWithCsr(var self, domains: List[String], hook: ChallengeHook, csrDer: List[U8]) -> AcmeCertificate ! AcmeError {
+		let acct = match self.EnsureAccount() {
+			.Ok(a) => a
+			.Err(e) => return .Err(e)
+		}
+		let dir = match self.EnsureDirectory() {
+			.Ok(d) => d
+			.Err(e) => return .Err(e)
+		}
+		let orderPayload = match BuildNewOrderPayload(domains) {
+			.Ok(p) => p
+			.Err(e) => return .Err(e)
+		}
+		let orderResp = match self.SignedPost(dir.newNonce, dir.newOrder, orderPayload, false, acct.url, "application/json") {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let orderUrl = match orderResp.Header("Location") {
+			.Some(loc) => loc
+			.None => return .Err(AcmeError.New(.Protocol, "ACME newOrder response missing Location header"))
+		}
+		match ValidateAcmeUrl(orderUrl, self.opts.allowLoopbackHttp) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+		var order = match ParseOrderResponse(orderResp.Text(), orderUrl, self.opts.limits.maxResponseBytes) {
+			.Ok(o) => o
+			.Err(e) => return .Err(e)
+		}
+		var ai: I64 = 0
+		for ai < order.authorizations.Len() {
+			match self.FulfillAuthorization(dir, acct.url, order.authorizations[ai], hook) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(e)
+			}
+			ai += 1
+		}
+		if order.finalizeUrl.Len() == 0 {
+			return .Err(AcmeError.New(.Protocol, "ACME order missing finalize URL"))
+		}
+		let finResp = match self.SignedPost(dir.newNonce, order.finalizeUrl, BuildFinalizePayload(csrDer), false, acct.url, "application/json") {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		order = match ParseOrderResponse(finResp.Text(), orderUrl, self.opts.limits.maxResponseBytes) {
+			.Ok(o) => o
+			.Err(e) => return .Err(e)
+		}
+		var poll: I64 = 0
+		for order.status != .Valid {
+			if order.status == .Invalid {
+				return .Err(AcmeError.New(.Protocol, "ACME order became invalid: " + order.errorDetail))
+			}
+			if poll >= self.opts.limits.maxPollAttempts {
+				return .Err(AcmeError.New(.Protocol, "timed out waiting for ACME order to become valid"))
+			}
+			self.WaitBetweenPolls()
+			let pResp = match self.SignedPost(dir.newNonce, orderUrl, "", false, acct.url, "application/json") {
+				.Ok(r) => r
+				.Err(e) => return .Err(e)
+			}
+			order = match ParseOrderResponse(pResp.Text(), orderUrl, self.opts.limits.maxResponseBytes) {
+				.Ok(o) => o
+				.Err(e) => return .Err(e)
+			}
+			poll += 1
+		}
+		if order.certificateUrl.Len() == 0 {
+			return .Err(AcmeError.New(.Protocol, "valid ACME order missing certificate URL"))
+		}
+		let certResp = match self.SignedPost(dir.newNonce, order.certificateUrl, "", false, acct.url, "application/pem-certificate-chain") {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let certPem = certResp.Text()
+		let nowSec = if self.opts.nowUnixSec > 0 { self.opts.nowUnixSec } else { time.SystemTime.Now().UnixSeconds() }
+		let leaf = match ParseAndValidateCertChain(certPem, domains, nowSec, self.opts.limits.maxResponseBytes) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e)
+		}
+		let chain = match asn1.ParseCertificateChainPem(certPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to parse leaf DER: " + e.ToString()))
+		}
+		.Ok(AcmeCertificate{
+			orderUrl: orderUrl
+			certificateUrl: order.certificateUrl
+			certChainPem: certPem
+			leafDer: chain[0]
+			notBeforeSec: leaf.notBeforeSec
+			notAfterSec: leaf.notAfterSec
+			sanDns: leaf.sanDns
+			sanIps: leaf.sanIps
+		})
+	}
+}

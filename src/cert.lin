@@ -1,0 +1,122 @@
+//! Sans-IO PKCS#10 CSR builder, X.509 certificate chain SAN validator, and deterministic renewal check.
+
+import asn1
+import crypto
+import std.strings
+import tls
+
+/// Encodes an Ed25519 SubjectPublicKeyInfo (SPKI) DER structure using `asn1`.
+pub fun BuildEd25519SpkiDer(pubKey32: List[U8]) -> List[U8] ! AcmeError {
+	if pubKey32.Len() != 32 {
+		return .Err(AcmeError.New(.Protocol, "Ed25519 public key must be 32 bytes"))
+	}
+	let oidTlv = match asn1.EncodeOidTlv(asn1.OID_ED25519) {
+		.Ok(v) => v
+		.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to encode Ed25519 OID: " + e.ToString()))
+	}
+	let algSeq = asn1.EncodeSequence(oidTlv.AsSlice())
+	let keyBits = asn1.EncodeBitString(pubKey32.AsSlice(), 0u8)
+	let body = List[U8].WithCapacity(algSeq.Len() + keyBits.Len())
+	body.AppendSlice(algSeq.AsSlice())
+	body.AppendSlice(keyBits.AsSlice())
+	.Ok(asn1.EncodeSequence(body.AsSlice()))
+}
+
+/// Builds a strict PKCS#10 DER CSR for `domains` signed by an Ed25519 key pair via `asn1.BuildCsrDer`.
+pub fun BuildEd25519CsrDer(domains: List[String], kp: crypto.Ed25519KeyPair) -> List[U8] ! AcmeError {
+	if domains.Len() == 0 {
+		return .Err(AcmeError.New(.Protocol, "CSR requires at least one domain"))
+	}
+	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	match asn1.BuildCsrDer(domains[0], spki.AsSlice(), asn1.OID_ED25519, domains, (tbs: Slice[U8]) => {
+		let msg = List[U8].WithCapacity(tbs.Len())
+		msg.AppendSlice(tbs)
+		crypto.Ed25519Sign(kp.seed, msg)
+	}) {
+		.Ok(der) => .Ok(der)
+		.Err(e) => .Err(AcmeError.New(.Protocol, "failed to build CSR: " + e.ToString()))
+	}
+}
+
+/// Matches a requested domain or IP against a certificate's SAN lists (RFC 6125 wildcard matching for DNS).
+pub fun CertMatchesIdentifier(summary: asn1.X509Summary, ident: AcmeIdentifier) -> Bool {
+	if ident.kind == "ip" {
+		var i: I64 = 0
+		for i < summary.sanIps.Len() {
+			if summary.sanIps[i].ToAsciiLower() == ident.value { return true }
+			i += 1
+		}
+		return false
+	}
+	var i: I64 = 0
+	for i < summary.sanDns.Len() {
+		if tls.MatchDnsName(summary.sanDns[i], ident.value) { return true }
+		i += 1
+	}
+	false
+}
+
+/// Parses a PEM certificate chain via `asn1`, validates leaf SANs match every requested domain,
+/// and checks validity timestamps when `nowSec > 0`.
+pub fun ParseAndValidateCertChain(certChainPem: String, domains: List[String], nowSec: I64, maxBytes: I64) -> asn1.X509Summary ! AcmeError {
+	if certChainPem.Len() > maxBytes {
+		return .Err(AcmeError.New(.LimitExceeded, "certificate chain exceeds maxResponseBytes"))
+	}
+	let chain = match asn1.ParseCertificateChainPem(certChainPem) {
+		.Ok(c) => c
+		.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid certificate chain PEM: " + e.ToString()))
+	}
+	if chain.Len() == 0 {
+		return .Err(AcmeError.New(.Protocol, "certificate chain is empty"))
+	}
+	var idx: I64 = 0
+	var leafSummaryOpt: ?asn1.X509Summary = .None
+	for idx < chain.Len() {
+		let parsed = match asn1.ParseX509Summary(chain[idx].AsSlice()) {
+			.Ok(s) => s
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid X.509 certificate in chain: " + e.ToString()))
+		}
+		if idx == 0 {
+			leafSummaryOpt = .Some(parsed)
+		}
+		idx += 1
+	}
+	let leaf = match leafSummaryOpt {
+		.Some(s) => s
+		.None => return .Err(AcmeError.New(.Protocol, "missing leaf certificate"))
+	}
+	if nowSec > 0 && (nowSec < leaf.notBeforeSec || nowSec > leaf.notAfterSec) {
+		return .Err(AcmeError.New(.CertMismatch, "issued leaf certificate is not valid at current time"))
+	}
+	var di: I64 = 0
+	for di < domains.Len() {
+		let ident = match ValidateDomain(domains[di]) {
+			.Ok(id) => id
+			.Err(e) => return .Err(e)
+		}
+		if !CertMatchesIdentifier(leaf, ident) {
+			return .Err(AcmeError.New(.CertMismatch, "issued certificate SAN does not match requested identifier: " + domains[di]))
+		}
+		di += 1
+	}
+	.Ok(leaf)
+}
+
+/// Deterministic certificate renewal decision (P7).
+///
+/// Returns `true` when `notAfterSec <= notBeforeSec`, when `nowSec >= notAfterSec`,
+/// or when elapsed lifetime fraction `>= renewRatio` (e.g., `0.6667` = renew after 2/3 lifetime).
+/// Invalid ratios (`<= 0.0` or NaN) default safely to `true`; ratios `>= 1.0` renew only at expiry.
+pub fun NeedsRenewalAt(notAfterSec: I64, notBeforeSec: I64, nowSec: I64, renewRatio: F64) -> Bool {
+	if notAfterSec <= notBeforeSec { return true }
+	if nowSec >= notAfterSec { return true }
+	if !(renewRatio > 0.0) { return true }
+	if renewRatio >= 1.0 { return nowSec >= notAfterSec }
+	if nowSec <= notBeforeSec { return false }
+	let lifetime = (notAfterSec - notBeforeSec) as F64
+	let elapsed = (nowSec - notBeforeSec) as F64
+	elapsed >= lifetime * renewRatio
+}

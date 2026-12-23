@@ -1,0 +1,516 @@
+//! Sans-IO RFC 8555 ACME v2 URL checks and JSON codecs.
+
+import jwt
+import std.json
+import std.strings
+
+/// Checks whether `host` (without port, IPv6 unbracketed) is a loopback address.
+pub fun IsLoopbackHost(host: String) -> Bool {
+	let lower = host.ToAsciiLower()
+	lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+}
+
+fun ExtractUrlHost(rest: String) -> String ! AcmeError {
+	var authEnd = rest.Len()
+	var i: I64 = 0
+	for i < rest.Len() {
+		let b = rest.ByteAt(i)
+		if b == b'/' || b == b'?' || b == b'#' {
+			authEnd = i
+			break
+		}
+		i += 1
+	}
+	let auth = rest.Slice(0, authEnd)
+	if auth.Len() == 0 {
+		return .Err(AcmeError.New(.InvalidUrl, "ACME URL missing host"))
+	}
+	if auth.Contains("@") {
+		return .Err(AcmeError.New(.InvalidUrl, "ACME URL must not contain userinfo"))
+	}
+	if auth.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var j: I64 = 1
+		for j < auth.Len() {
+			if auth.ByteAt(j) == b']' {
+				closeIdx = j
+				break
+			}
+			j += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(AcmeError.New(.InvalidUrl, "ACME URL has malformed IPv6 host"))
+		}
+		return .Ok(auth.Slice(1, closeIdx))
+	}
+	var colonIdx: I64 = -1
+	var k: I64 = 0
+	for k < auth.Len() {
+		if auth.ByteAt(k) == b':' {
+			colonIdx = k
+			break
+		}
+		k += 1
+	}
+	if colonIdx >= 0 {
+		if colonIdx == 0 {
+			return .Err(AcmeError.New(.InvalidUrl, "ACME URL missing host before port"))
+		}
+		return .Ok(auth.Slice(0, colonIdx))
+	}
+	.Ok(auth)
+}
+
+/// Strictly validates an ACME URL. Rejects control characters, whitespace, and non-`https://`
+/// schemes (plain `http://` is permitted only when `allowLoopbackHttp` is true AND the host is loopback).
+pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeError {
+	if url.Len() == 0 {
+		return .Err(AcmeError.New(.InvalidUrl, "ACME URL must not be empty"))
+	}
+	var i: I64 = 0
+	for i < url.Len() {
+		let b = url.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(AcmeError.New(.InvalidUrl, "ACME URL contains control or whitespace character"))
+		}
+		i += 1
+	}
+	if url.StartsWith("https://") {
+		let host = match ExtractUrlHost(url.Slice(8, url.Len())) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		if host.Len() == 0 {
+			return .Err(AcmeError.New(.InvalidUrl, "ACME URL has empty host"))
+		}
+		return .Ok(.())
+	}
+	if allowLoopbackHttp && url.StartsWith("http://") {
+		let host = match ExtractUrlHost(url.Slice(7, url.Len())) {
+			.Ok(h) => h
+			.Err(e) => return .Err(e)
+		}
+		if IsLoopbackHost(host) { return .Ok(.()) }
+		return .Err(AcmeError.New(.InvalidUrl, "plain http:// is forbidden for non-loopback host: " + host))
+	}
+	.Err(AcmeError.New(.InvalidUrl, "ACME URL must use https:// scheme: " + url))
+}
+
+/// Validates a DNS domain name or IP literal before sending it in an ACME order.
+pub fun ValidateDomain(domain: String) -> AcmeIdentifier ! AcmeError {
+	if domain.Len() == 0 || domain.Len() > 253 {
+		return .Err(AcmeError.New(.Protocol, "invalid domain length"))
+	}
+	var i: I64 = 0
+	for i < domain.Len() {
+		let b = domain.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 || b == b'/' || b == b'\\' || b == b'@' || b == b'?' || b == b'#' {
+			return .Err(AcmeError.New(.Protocol, "invalid character in domain: " + domain))
+		}
+		i += 1
+	}
+	let lower = domain.ToAsciiLower()
+	if IsIpv4Literal(lower) || IsIpv6Literal(lower) {
+		return .Ok(AcmeIdentifier{ kind: "ip"; value: lower })
+	}
+	.Ok(AcmeIdentifier{ kind: "dns"; value: lower })
+}
+
+fun IsIpv4Literal(s: String) -> Bool {
+	var dots: I64 = 0
+	var val: I64 = 0
+	var digits: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'.' {
+			if digits == 0 || val > 255 { return false }
+			dots += 1
+			val = 0
+			digits = 0
+		} else if b >= b'0' && b <= b'9' {
+			val = val * 10 + (b - b'0') as I64
+			digits += 1
+			if digits > 3 || val > 255 { return false }
+		} else {
+			return false
+		}
+		i += 1
+	}
+	dots == 3 && digits > 0 && val <= 255
+}
+
+fun IsIpv6Literal(s: String) -> Bool {
+	if !s.Contains(":") { return false }
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		let ok = b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b == b':' || b == b'.'
+		if !ok { return false }
+		i += 1
+	}
+	true
+}
+
+fun ParseAcmeJson(raw: String, maxBytes: I64) -> json.JsonValue ! AcmeError {
+	if raw.Len() > maxBytes {
+		return .Err(AcmeError.New(.LimitExceeded, "ACME JSON response exceeds maxResponseBytes"))
+	}
+	match json.JsonValue.ParseWith(raw, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 64 }) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(AcmeError.New(.Protocol, "invalid ACME JSON: " + e.ToString()))
+	}
+}
+
+fun RequireStrField(obj: Map[String, json.JsonValue], key: String) -> String ! AcmeError {
+	match obj.Get(key) {
+		.Some(v) => match v {
+			.Str(s) => {
+				if s.Len() == 0 {
+					return .Err(AcmeError.New(.Protocol, "ACME JSON field '" + key + "' must not be empty"))
+				}
+				.Ok(s)
+			}
+			_ => .Err(AcmeError.New(.Protocol, "ACME JSON field '" + key + "' must be a string"))
+		}
+		.None => .Err(AcmeError.New(.Protocol, "ACME JSON missing required field '" + key + "'"))
+	}
+}
+
+fun OptionalStrField(obj: Map[String, json.JsonValue], key: String) -> String {
+	match obj.Get(key) {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => ""
+		}
+		.None => ""
+	}
+}
+
+/// Parses an RFC 8555 Directory JSON document and validates all required endpoint URLs.
+pub fun ParseDirectory(jsonStr: String, maxBytes: I64, allowLoopbackHttp: Bool) -> AcmeDirectory ! AcmeError {
+	let root = match ParseAcmeJson(jsonStr, maxBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj = match root {
+		.Obj(m) => m
+		_ => return .Err(AcmeError.New(.Protocol, "ACME directory must be a JSON object"))
+	}
+	let newNonce = match RequireStrField(obj, "newNonce") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	let newAccount = match RequireStrField(obj, "newAccount") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	let newOrder = match RequireStrField(obj, "newOrder") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	match ValidateAcmeUrl(newNonce, allowLoopbackHttp) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	match ValidateAcmeUrl(newAccount, allowLoopbackHttp) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	match ValidateAcmeUrl(newOrder, allowLoopbackHttp) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	.Ok(AcmeDirectory{
+		newNonce: newNonce
+		newAccount: newAccount
+		newOrder: newOrder
+		revokeCert: OptionalStrField(obj, "revokeCert")
+		keyChange: OptionalStrField(obj, "keyChange")
+		newAuthz: OptionalStrField(obj, "newAuthz")
+	})
+}
+
+/// Parses an RFC 7807 ACME problem document returned on 4xx/5xx responses.
+pub fun ParseProblemDocument(jsonStr: String, fallbackStatus: I64) -> AcmeProblem {
+	match ParseAcmeJson(jsonStr, 65536) {
+		.Ok(v) => match v {
+			.Obj(obj) => {
+				let status = match obj.Get("status") {
+					.Some(sv) => match sv {
+						.Int(n) => n
+						_ => fallbackStatus
+					}
+					.None => fallbackStatus
+				}
+				AcmeProblem{
+					status: status
+					problemType: OptionalStrField(obj, "type")
+					detail: OptionalStrField(obj, "detail")
+				}
+			}
+			_ => AcmeProblem{ status: fallbackStatus; detail: jsonStr }
+		}
+		.Err(_) => AcmeProblem{ status: fallbackStatus; detail: jsonStr }
+	}
+}
+
+/// Converts an HTTP error response into a structured `AcmeError`, classifying `badNonce`.
+pub fun ErrorFromProblem(status: I64, body: String) -> AcmeError {
+	let p = ParseProblemDocument(body, status)
+	let kind: AcmeErrorKind = if p.problemType == "urn:ietf:params:acme:error:badNonce" { .BadNonce } else { .Protocol }
+	AcmeError.NewProblem(kind, p.status, p.problemType, p.detail)
+}
+
+/// Parses an RFC 8555 order status string.
+pub fun ParseOrderStatus(status: String) -> AcmeOrderStatus ! AcmeError {
+	if status == "pending" { return .Ok(.Pending) }
+	if status == "ready" { return .Ok(.Ready) }
+	if status == "processing" { return .Ok(.Processing) }
+	if status == "valid" { return .Ok(.Valid) }
+	if status == "invalid" { return .Ok(.Invalid) }
+	.Err(AcmeError.New(.Protocol, "unknown ACME order status: " + status))
+}
+
+/// Parses an RFC 8555 Order JSON object.
+pub fun ParseOrderResponse(jsonStr: String, orderUrl: String, maxBytes: I64) -> AcmeOrder ! AcmeError {
+	let root = match ParseAcmeJson(jsonStr, maxBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj = match root {
+		.Obj(m) => m
+		_ => return .Err(AcmeError.New(.Protocol, "ACME order must be a JSON object"))
+	}
+	let statusStr = match RequireStrField(obj, "status") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	let status = match ParseOrderStatus(statusStr) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	let identifiers: List[AcmeIdentifier] = []
+	match obj.Get("identifiers") {
+		.Some(v) => match v {
+			.Arr(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Obj(im) => {
+							identifiers.Push(AcmeIdentifier{
+								kind: OptionalStrField(im, "type")
+								value: OptionalStrField(im, "value")
+							})
+						}
+						_ => {}
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+		.None => {}
+	}
+	let authzs: List[String] = []
+	match obj.Get("authorizations") {
+		.Some(v) => match v {
+			.Arr(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Str(s) => authzs.Push(s)
+						_ => {}
+					}
+					i += 1
+				}
+			}
+			_ => {}
+		}
+		.None => {}
+	}
+	var errorDetail = ""
+	match obj.Get("error") {
+		.Some(ev) => match ev {
+			.Obj(em) => {
+				errorDetail = OptionalStrField(em, "detail")
+				if errorDetail.Len() == 0 {
+					errorDetail = OptionalStrField(em, "type")
+				}
+			}
+			_ => {}
+		}
+		.None => {}
+	}
+	.Ok(AcmeOrder{
+		url: orderUrl
+		status: status
+		expires: OptionalStrField(obj, "expires")
+		identifiers: identifiers
+		authorizations: authzs
+		finalizeUrl: OptionalStrField(obj, "finalize")
+		certificateUrl: OptionalStrField(obj, "certificate")
+		errorDetail: errorDetail
+	})
+}
+
+/// Parses an RFC 8555 Authorization JSON object.
+pub fun ParseAuthorizationResponse(jsonStr: String, authzUrl: String, maxBytes: I64) -> AcmeAuthorization ! AcmeError {
+	let root = match ParseAcmeJson(jsonStr, maxBytes) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj = match root {
+		.Obj(m) => m
+		_ => return .Err(AcmeError.New(.Protocol, "ACME authorization must be a JSON object"))
+	}
+	let status = match RequireStrField(obj, "status") {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	var ident = AcmeIdentifier{ kind: "dns"; value: "" }
+	match obj.Get("identifier") {
+		.Some(v) => match v {
+			.Obj(im) => {
+				ident = AcmeIdentifier{
+					kind: OptionalStrField(im, "type")
+					value: OptionalStrField(im, "value")
+				}
+			}
+			_ => return .Err(AcmeError.New(.Protocol, "ACME authorization identifier must be an object"))
+		}
+		.None => return .Err(AcmeError.New(.Protocol, "ACME authorization missing identifier"))
+	}
+	let wildcard = match obj.Get("wildcard") {
+		.Some(v) => match v {
+			.Bool(b) => b
+			_ => false
+		}
+		.None => false
+	}
+	let challenges: List[AcmeChallenge] = []
+	match obj.Get("challenges") {
+		.Some(v) => match v {
+			.Arr(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Obj(cm) => {
+							var errDetail = ""
+							match cm.Get("error") {
+								.Some(ev) => match ev {
+									.Obj(em) => {
+										errDetail = OptionalStrField(em, "detail")
+									}
+									_ => {}
+								}
+								.None => {}
+							}
+							challenges.Push(AcmeChallenge{
+								challengeType: OptionalStrField(cm, "type")
+								url: OptionalStrField(cm, "url")
+								status: OptionalStrField(cm, "status")
+								token: OptionalStrField(cm, "token")
+								errorDetail: errDetail
+							})
+						}
+						_ => {}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(AcmeError.New(.Protocol, "ACME authorization challenges must be an array"))
+		}
+		.None => return .Err(AcmeError.New(.Protocol, "ACME authorization missing challenges"))
+	}
+	.Ok(AcmeAuthorization{
+		url: authzUrl
+		identifier: ident
+		status: status
+		expires: OptionalStrField(obj, "expires")
+		wildcard: wildcard
+		challenges: challenges
+	})
+}
+
+/// Validates a challenge token against RFC 8555 §8.1 / base64url safe characters.
+pub fun ValidateChallengeToken(token: String) -> Unit ! AcmeError {
+	if token.Len() == 0 || token.Len() > 512 {
+		return .Err(AcmeError.New(.ChallengeFailed, "invalid ACME challenge token length"))
+	}
+	var i: I64 = 0
+	for i < token.Len() {
+		let b = token.ByteAt(i)
+		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_'
+		if !ok {
+			return .Err(AcmeError.New(.ChallengeFailed, "invalid character in ACME challenge token"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Selects the challenge matching `preferredType` from an authorization object.
+pub fun SelectChallenge(authz: AcmeAuthorization, preferredType: AcmeChallengeType) -> AcmeChallenge ! AcmeError {
+	let want = preferredType.ToString()
+	var i: I64 = 0
+	for i < authz.challenges.Len() {
+		let ch = authz.challenges[i]
+		if ch.challengeType == want {
+			match ValidateChallengeToken(ch.token) {
+				.Ok(_) => return .Ok(ch)
+				.Err(e) => return .Err(e)
+			}
+		}
+		i += 1
+	}
+	.Err(AcmeError.New(.ChallengeFailed, "authorization does not offer challenge type " + want))
+}
+
+/// Builds the JSON payload for `newAccount`.
+pub fun BuildNewAccountPayload(contact: List[String], termsOfServiceAgreed: Bool, onlyReturnExisting: Bool) -> String {
+	var obj: Map[String, json.JsonValue] = [:]
+	if onlyReturnExisting {
+		obj.Set("onlyReturnExisting", json.JsonValue.Bool(true))
+	} else {
+		obj.Set("termsOfServiceAgreed", json.JsonValue.Bool(termsOfServiceAgreed))
+		if contact.Len() > 0 {
+			let items: List[json.JsonValue] = []
+			var i: I64 = 0
+			for i < contact.Len() {
+				items.Push(json.JsonValue.Str(contact[i]))
+				i += 1
+			}
+			obj.Set("contact", json.JsonValue.Arr(items))
+		}
+	}
+	json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true })
+}
+
+/// Builds the JSON payload for `newOrder` after validating every requested domain/IP.
+pub fun BuildNewOrderPayload(domains: List[String]) -> String ! AcmeError {
+	if domains.Len() == 0 {
+		return .Err(AcmeError.New(.Protocol, "ACME order requires at least one domain"))
+	}
+	let idents: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < domains.Len() {
+		let ident = match ValidateDomain(domains[i]) {
+			.Ok(id) => id
+			.Err(e) => return .Err(e)
+		}
+		var im: Map[String, json.JsonValue] = [:]
+		im.Set("type", json.JsonValue.Str(ident.kind))
+		im.Set("value", json.JsonValue.Str(ident.value))
+		idents.Push(json.JsonValue.Obj(im))
+		i += 1
+	}
+	var obj: Map[String, json.JsonValue] = [:]
+	obj.Set("identifiers", json.JsonValue.Arr(idents))
+	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+}
+
+/// Builds the JSON payload for order finalization (`{"csr":"<base64url(der)>"}`).
+pub fun BuildFinalizePayload(csrDer: List[U8]) -> String {
+	"{\"csr\":\"" + jwt.Base64UrlEncodeBytes(csrDer) + "\"}"
+}

@@ -1,0 +1,413 @@
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import crypto
+import jwt
+import std.encoding
+import std.hash
+import std.json
+import std.testing
+import tls
+
+fun TestEd25519Seed(tag: U8) -> List[U8] {
+	let seed = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		seed.Push((i * 7 + tag as I64 * 13 + 1 & 0xFF) as U8)
+		i += 1
+	}
+	seed
+}
+
+fun TestBuildSignedLeafPem(cn: String, sans: List[String], notBefore: String, notAfter: String, tag: U8) -> String {
+	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(tag)) {
+		.Ok(k) => k
+		.Err(e) => panic ("test keygen: " + e)
+	}
+	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
+		.Ok(s) => s
+		.Err(e) => panic ("test spki: " + e.ToString())
+	}
+	let serial: List[U8] = [0x01u8, 0x02u8, 0x03u8, tag]
+	let der = match asn1.BuildSelfSignedCertDer(cn, "Lin Test ACME CA", serial.AsSlice(), notBefore, notAfter, spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
+		let msg = List[U8].WithCapacity(tbs.Len())
+		msg.AppendSlice(tbs)
+		crypto.Ed25519Sign(kp.seed, msg)
+	}) {
+		.Ok(d) => d
+		.Err(e) => panic ("test cert: " + e.ToString())
+	}
+	asn1.EncodePem("CERTIFICATE", der.AsSlice())
+}
+
+@Test
+fun TestKeyAuthorizationAndDns01Vectors(t: ^testing.Test) {
+	// Deterministic RFC 8555 §8.1 / §8.4 formula verification.
+	let token = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+	let thumb = "0x1234567890abcdef_thumbprint"
+	let keyAuth = ComputeKeyAuthorization(token, thumb)
+	t.Equal(keyAuth, token + "." + thumb)
+
+	let dnsTxt = ComputeDns01Txt(keyAuth)
+	let digest = hash.Sha256(keyAuth.Bytes())
+	let digestList: List[U8] = []
+	digestList.AppendSlice(digest.AsSlice())
+	let expected = jwt.Base64UrlEncodeBytes(digestList)
+	t.Equal(dnsTxt, expected)
+	t.Equal(dnsTxt.Len(), 43)
+
+	// RFC 8037 §A.1 Ed25519 public key canonical JWK thumbprint (verified deterministic, unpadded base64url).
+	let pubBytes = match jwt.Base64UrlDecodeBytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo") {
+		.Ok(b) => b
+		.Err(e) => panic e
+	}
+	let acct = AcmeAccountKey{
+		alg: .EdDSA
+		ed25519Seed: TestEd25519Seed(1u8)
+		ed25519Public: pubBytes
+	}
+	let canon = match CanonicalPublicJwkJson(acct) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(canon, "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}")
+	let tp = match ComputeJwkThumbprint(acct) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(tp.Len(), 43)
+	t.Assert(!tp.Contains("="), "JWK thumbprint must be unpadded base64url")
+	t.Assert(!tp.Contains("+") && !tp.Contains("/"), "JWK thumbprint must be URL-safe base64url")
+}
+
+@Test
+fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
+	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(2u8)) {
+		.Ok(k) => k
+		.Err(e) => panic e
+	}
+	let acct = match AcmeAccountKey.FromEd25519KeyPair(kp) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let url = "https://acme.example/new-account"
+	let nonce = "abc123_nonce"
+	let payload = BuildNewAccountPayload(["mailto:ops@example.com"], true, false)
+
+	// Registration path: uses jwk, MUST NOT contain kid.
+	let jwsJwk = match BuildAcmeJws(acct, "", nonce, url, payload) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let doc1 = match json.JsonValue.Parse(jwsJwk) {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+	let obj1 = match doc1 {
+		.Obj(m) => m
+		_ => panic "expected JWS object"
+	}
+	let p1B64 = match obj1.Get("protected") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => panic "protected must be string"
+		}
+		.None => panic "missing protected"
+	}
+	let s1B64 = match obj1.Get("signature") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => panic "signature must be string"
+		}
+		.None => panic "missing signature"
+	}
+	let pay1B64 = match obj1.Get("payload") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => panic "payload must be string"
+		}
+		.None => panic "missing payload"
+	}
+	let p1Json = match jwt.Base64UrlDecode(p1B64) {
+		.Ok(s) => s
+		.Err(e) => panic e
+	}
+	t.Assert(p1Json.Contains("\"alg\":\"EdDSA\""), "missing EdDSA alg")
+	t.Assert(p1Json.Contains("\"jwk\":"), "registration JWS must contain jwk")
+	t.Assert(!p1Json.Contains("\"kid\""), "registration JWS must not contain kid")
+	t.Assert(p1Json.Contains("\"nonce\":\"" + nonce + "\""), "missing nonce")
+	t.Assert(p1Json.Contains("\"url\":\"" + url + "\""), "missing url")
+
+	// Verify Ed25519 signature over protected.payload.
+	let sigBytes = match jwt.Base64UrlDecodeBytes(s1B64) {
+		.Ok(b) => b
+		.Err(e) => panic e
+	}
+	let signInput = p1B64 + "." + pay1B64
+	let signBytes: List[U8] = []
+	signBytes.AppendSlice(signInput.Bytes())
+	t.Assert(crypto.Ed25519Verify(kp.publicKey, signBytes, sigBytes), "Ed25519 JWS signature must verify")
+
+	// Post-registration POST-as-GET path: uses kid, MUST NOT contain jwk, empty payload.
+	let kid = "https://acme.example/acct/42"
+	let jwsKid = match BuildAcmeJws(acct, kid, "nonce-2", "https://acme.example/order/7", "") {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	let obj2 = match json.JsonValue.Parse(jwsKid) {
+		.Ok(v) => match v {
+			.Obj(m) => m
+			_ => panic "expected JWS object"
+		}
+		.Err(e) => panic e.ToString()
+	}
+	let p2B64 = match obj2.Get("protected") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => panic "protected must be string"
+		}
+		.None => panic "missing protected"
+	}
+	let pay2B64 = match obj2.Get("payload") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => panic "payload must be string"
+		}
+		.None => panic "missing payload"
+	}
+	t.Equal(pay2B64, "")
+	let p2Json = match jwt.Base64UrlDecode(p2B64) {
+		.Ok(s) => s
+		.Err(e) => panic e
+	}
+	t.Assert(p2Json.Contains("\"kid\":\"" + kid + "\""), "post-reg JWS must contain kid")
+	t.Assert(!p2Json.Contains("\"jwk\""), "post-reg JWS must not contain jwk")
+
+	// Empty nonce must be rejected.
+	let emptyNonceErr = match BuildAcmeJws(acct, kid, "", url, "{}") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .BadNonce
+	}
+	t.Assert(emptyNonceErr, "empty nonce must fail with .BadNonce")
+}
+
+@Test
+fun TestEs256JwsCallback(t: ^testing.Test) {
+	let x = TestEd25519Seed(11u8)
+	let y = TestEd25519Seed(12u8)
+	let called = box 0
+	let acct = match AcmeAccountKey.FromEs256Callback(x, y, (input: Slice[U8]) => {
+		*called = *called + 1
+		let sig = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			sig.Push((i + input.Len() & 0xFF) as U8)
+			i += 1
+		}
+		.Ok(sig)
+	}) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let jws = match BuildAcmeJwsWithJwk(acct, "n-es256", "https://acme.example/new-account", "{}") {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(*called, 1)
+	t.Assert(jws.Contains("\"protected\":"), "ES256 JWS missing protected")
+	let tp = match ComputeJwkThumbprint(acct) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(tp.Len(), 43)
+
+	// Short ES256 signature must be rejected.
+	let badAcct = match AcmeAccountKey.FromEs256Callback(x, y, (input: Slice[U8]) => {
+		_ = input.Len()
+		.Ok([1u8, 2u8, 3u8])
+	}) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let badSigErr = match BuildAcmeJwsWithJwk(badAcct, "n-es256", "https://acme.example/new-account", "{}") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .Protocol
+	}
+	t.Assert(badSigErr, "non-64-byte ES256 signature must be rejected")
+}
+
+@Test
+fun TestDirectoryOrderAuthzAndNeedsRenewal(t: ^testing.Test) {
+	let dirJson = "{\"newNonce\":\"https://acme.example/n\",\"newAccount\":\"https://acme.example/a\",\"newOrder\":\"https://acme.example/o\"}"
+	let dir = match ParseDirectory(dirJson, 4096, false) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dir.newNonce, "https://acme.example/n")
+	t.Equal(dir.newAccount, "https://acme.example/a")
+	t.Equal(dir.newOrder, "https://acme.example/o")
+
+	let orderJson = "{\"status\":\"pending\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"app.example.com\"}],\"authorizations\":[\"https://acme.example/az/1\"],\"finalize\":\"https://acme.example/fin/1\"}"
+	let order = match ParseOrderResponse(orderJson, "https://acme.example/ord/1", 4096) {
+		.Ok(o) => o
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(order.status == .Pending, "expected pending status")
+	t.Equal(order.authorizations.Len(), 1)
+	t.Equal(order.finalizeUrl, "https://acme.example/fin/1")
+
+	let authzJson = "{\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"https://acme.example/ch/1\",\"status\":\"pending\",\"token\":\"tok_ABC-123\"},{\"type\":\"dns-01\",\"url\":\"https://acme.example/ch/2\",\"status\":\"pending\",\"token\":\"tok_DNS-456\"}]}"
+	let authz = match ParseAuthorizationResponse(authzJson, "https://acme.example/az/1", 4096) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let hch = match SelectChallenge(authz, .Http01) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(hch.token, "tok_ABC-123")
+	let dch = match SelectChallenge(authz, .Dns01) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(dch.token, "tok_DNS-456")
+
+	// NeedsRenewalAt deterministic boundaries (90-day cert, 2/3 ratio = renew at day 60).
+	let nb: I64 = 1700000000
+	let na: I64 = nb + 90 * 86400
+	t.Assert(!NeedsRenewalAt(na, nb, nb + 59 * 86400, 0.6667), "day 59 should not renew")
+	t.Assert(NeedsRenewalAt(na, nb, nb + 61 * 86400, 0.6667), "day 61 should renew")
+	t.Assert(NeedsRenewalAt(na, nb, na, 0.6667), "at expiry must renew")
+	t.Assert(NeedsRenewalAt(nb, nb, nb, 0.5), "notAfter <= notBefore must renew")
+	t.Assert(NeedsRenewalAt(nb - 10, nb, nb, 0.5), "inverted validity must renew")
+	t.Assert(!NeedsRenewalAt(na, nb, nb - 100, 0.5), "before notBefore should not renew")
+	t.Assert(NeedsRenewalAt(na, nb, nb + 10, 0.0), "zero ratio should safely return true")
+}
+
+@Test
+fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
+	let acct = match AcmeAccountKey.FromEd25519Seed(TestEd25519Seed(5u8)) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	// Non-https directory URL must be rejected by default.
+	let httpErr = match AcmeClient.New("http://acme-v02.api.letsencrypt.org/directory", acct, AcmeClientOptions.Default()) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(httpErr, "plain http:// public directory URL must be rejected")
+
+	let loopbackHttpDefaultErr = match AcmeClient.New("http://127.0.0.1:8443/directory", acct, AcmeClientOptions.Default()) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(loopbackHttpDefaultErr, "plain http:// loopback must be rejected by default")
+
+	// Even with allowLoopbackHttp=true, non-loopback http:// must be rejected.
+	let remoteHttpErr = match ValidateAcmeUrl("http://example.com/directory", true) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(remoteHttpErr, "non-loopback http:// must still be rejected")
+
+	// Directory with non-https endpoint inside JSON must be rejected.
+	let badDirJson = "{\"newNonce\":\"http://acme.example/n\",\"newAccount\":\"https://acme.example/a\",\"newOrder\":\"https://acme.example/o\"}"
+	let badDirErr = match ParseDirectory(badDirJson, 4096, false) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(badDirErr, "directory containing http:// endpoint must be rejected")
+
+	// CRLF / NUL / userinfo in URL or domain must be rejected.
+	let crlfErr = match ValidateAcmeUrl("https://acme.example/dir\r\nX-Evil: 1", false) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(crlfErr, "CRLF in URL must be rejected")
+
+	let userinfoErr = match ValidateAcmeUrl("https://user:pass@acme.example/dir", false) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .InvalidUrl
+	}
+	t.Assert(userinfoErr, "userinfo in URL must be rejected")
+
+	let domErr = match ValidateDomain("evil.com\r\nfoo") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .Protocol
+	}
+	t.Assert(domErr, "CRLF in domain must be rejected")
+
+	// Nonce retry cap > 3 must be rejected.
+	let badLimits = AcmeLimits{ maxResponseBytes: 1024; maxNonceRetries: 4; maxPollAttempts: 10 }
+	let limErr = match badLimits.Validate() {
+		.Ok(_) => false
+		.Err(e) => e.kind == .LimitExceeded
+	}
+	t.Assert(limErr, "maxNonceRetries > 3 must be rejected")
+
+	// Response > limit must be rejected.
+	let big = StringBuilder.WithCapacity(1200)
+	var bi: I64 = 0
+	for bi < 1050 {
+		big.Append("a")
+		bi += 1
+	}
+	let overErr = match ParseOrderResponse(big.Build(), "https://acme.example/o", 1024) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .LimitExceeded
+	}
+	t.Assert(overErr, "oversized response must fail with .LimitExceeded")
+
+	// Challenge token with path traversal / illegal chars must be rejected.
+	let tokErr = match ValidateChallengeToken("../etc/passwd") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .ChallengeFailed
+	}
+	t.Assert(tokErr, "unsafe challenge token must be rejected")
+
+	// SAN mismatch & valid wildcard SAN matching.
+	let pem = TestBuildSignedLeafPem("good.example.com", ["good.example.com", "*.sub.example.com"], "260101000000Z", "270101000000Z", 9u8)
+	let okSummary = match ParseAndValidateCertChain(pem, ["good.example.com", "api.sub.example.com"], 1770000000, 65536) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(okSummary.subjectCn, "good.example.com")
+
+	let mismatchErr = match ParseAndValidateCertChain(pem, ["evil.example.com"], 1770000000, 65536) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .CertMismatch
+	}
+	t.Assert(mismatchErr, "SAN mismatch must fail with .CertMismatch")
+
+	let expiredErr = match ParseAndValidateCertChain(pem, ["good.example.com"], 1900000000, 65536) {
+		.Ok(_) => false
+		.Err(e) => e.kind == .CertMismatch
+	}
+	t.Assert(expiredErr, "expired cert must fail with .CertMismatch")
+
+	// CSR round-trip via asn1.BuildCsrDer & ParseCsrSummary.
+	let csrKp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(15u8)) {
+		.Ok(k) => k
+		.Err(e) => panic e
+	}
+	let csrDer = match BuildEd25519CsrDer(["svc.example.com", "alt.example.com"], csrKp) {
+		.Ok(d) => d
+		.Err(e) => panic e.ToString()
+	}
+	let csrSum = match asn1.ParseCsrSummary(csrDer.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(csrSum.subjectCn, "svc.example.com")
+	t.Equal(csrSum.sans.Len(), 2)
+}
+
+@Test
+fun TestBadNonceProblemClassification(t: ^testing.Test) {
+	let body = "{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"JWS has an invalid anti-replay nonce\",\"status\":400}"
+	let err = ErrorFromProblem(400, body)
+	t.Assert(err.kind == .BadNonce, "expected BadNonce kind")
+	t.Assert(err.IsBadNonce(), "expected IsBadNonce() == true")
+	t.Equal(err.status, 400)
+	t.Equal(err.problemType, "urn:ietf:params:acme:error:badNonce")
+}

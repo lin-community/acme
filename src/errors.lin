@@ -1,0 +1,127 @@
+//! Structured error types for RFC 8555 ACME v2 operations.
+
+/// Classification of errors returned by `acme`.
+pub enum AcmeErrorKind {
+	Protocol
+	BadNonce
+	ChallengeFailed
+	InvalidUrl
+	CertMismatch
+	LimitExceeded
+	Network
+	Tls
+}
+
+def AcmeErrorKind: Eq {
+	/// Returns true when both error kinds are identical.
+	pub fun Eq(self, other: AcmeErrorKind) -> Bool {
+		match self {
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.BadNonce => match other {
+				.BadNonce => true
+				_ => false
+			}
+			.ChallengeFailed => match other {
+				.ChallengeFailed => true
+				_ => false
+			}
+			.InvalidUrl => match other {
+				.InvalidUrl => true
+				_ => false
+			}
+			.CertMismatch => match other {
+				.CertMismatch => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Network => match other {
+				.Network => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+		}
+	}
+}
+
+def AcmeErrorKind: ToString {
+	/// Returns a stable lowercase identifier for this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.Protocol => "protocol"
+			.BadNonce => "bad_nonce"
+			.ChallengeFailed => "challenge_failed"
+			.InvalidUrl => "invalid_url"
+			.CertMismatch => "cert_mismatch"
+			.LimitExceeded => "limit_exceeded"
+			.Network => "network"
+			.Tls => "tls"
+		}
+	}
+}
+
+/// Structured error returned by all fallible functions in `acme`.
+pub struct AcmeError {
+	pub kind: AcmeErrorKind
+	pub message: String
+	pub status: I64 = 0
+	pub problemType: String = ""
+}
+
+def AcmeError {
+	/// Creates a new `AcmeError` with `kind` and `message`.
+	pub fun New(kind: AcmeErrorKind, message: String) -> AcmeError {
+		AcmeError{
+			kind: kind
+			message: message
+			status: 0
+			problemType: ""
+		}
+	}
+
+	/// Creates a new `AcmeError` annotated with an HTTP status code.
+	pub fun WithStatus(kind: AcmeErrorKind, status: I64, message: String) -> AcmeError {
+		AcmeError{
+			kind: kind
+			message: message
+			status: status
+			problemType: ""
+		}
+	}
+
+	/// Creates a new `AcmeError` from an RFC 7807 ACME problem document.
+	pub fun NewProblem(kind: AcmeErrorKind, status: I64, problemType: String, detail: String) -> AcmeError {
+		let msg = if detail.Len() > 0 { detail } else { problemType }
+		AcmeError{
+			kind: kind
+			message: msg
+			status: status
+			problemType: problemType
+		}
+	}
+
+	/// Returns true when this error represents an RFC 8555 `badNonce` problem.
+	pub fun IsBadNonce(self) -> Bool {
+		self.kind == .BadNonce || self.problemType == "urn:ietf:params:acme:error:badNonce"
+	}
+}
+
+def AcmeError: ToString {
+	/// Formats this error as `kind: message` (including HTTP status when non-zero).
+	pub fun ToString(self) -> String {
+		let base = if self.status > 0 { self.kind.ToString() + " (" + self.status.ToString() + "): " + self.message } else { self.kind.ToString() + ": " + self.message }
+		if self.problemType.Len() > 0 {
+			base + " [" + self.problemType + "]"
+		} else {
+			base
+		}
+	}
+}
