@@ -58,7 +58,7 @@ fun NewMockState(badNonces: I64) -> ^MockAcmeState {
 fun IssueMockCertPem(caSeed: List[U8], domain: String, mismatchSan: Bool) -> String {
 	let kp = match crypto.Ed25519KeyPairFromSeed(caSeed) {
 		.Ok(k) => k
-		.Err(e) => panic ("mock ca key: " + e)
+		.Err(e) => panic ("mock ca key: " + e.ToString())
 	}
 	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
 		.Ok(s) => s
@@ -70,7 +70,10 @@ fun IssueMockCertPem(caSeed: List[U8], domain: String, mismatchSan: Bool) -> Str
 	let der = match asn1.BuildSelfSignedCertDer(sanDomain, "Lin Mock ACME CA", serial.AsSlice(), "250101000000Z", "300101000000Z", spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
 		let msg = List[U8].WithCapacity(tbs.Len())
 		msg.AppendSlice(tbs)
-		crypto.Ed25519Sign(kp.seed, msg)
+		match crypto.Ed25519Sign(kp.seed, msg) {
+			.Ok(sig) => .Ok(sig)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(d) => d
 		.Err(e) => panic ("mock cert: " + e.ToString())
@@ -374,7 +377,7 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 fun StartMockAcmeServer(badNonces: I64, oversized: Bool, mismatchSan: Bool, maxRequests: I64) -> struct(MockAcmeConfig, ^MockAcmeState, net.TcpListener) {
 	let kp = match crypto.Ed25519GenerateKey() {
 		.Ok(k) => k
-		.Err(e) => panic ("mock server key: " + e)
+		.Err(e) => panic ("mock server key: " + e.ToString())
 	}
 	let srvSpki = match BuildEd25519SpkiDer(kp.publicKey) {
 		.Ok(s) => s
@@ -384,7 +387,10 @@ fun StartMockAcmeServer(badNonces: I64, oversized: Bool, mismatchSan: Bool, maxR
 	let certDer = match asn1.BuildSelfSignedCertDer("127.0.0.1", "127.0.0.1", srvSerial.AsSlice(), "20200101000000Z", "20491231235959Z", srvSpki.AsSlice(), asn1.OID_ED25519, ["localhost", "127.0.0.1"], true, asn1.KEY_USAGE_DIGITAL_SIGNATURE | asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => {
 		let msg = List[U8].WithCapacity(tbs.Len())
 		msg.AppendSlice(tbs)
-		crypto.Ed25519Sign(kp.seed, msg)
+		match crypto.Ed25519Sign(kp.seed, msg) {
+			.Ok(sig) => .Ok(sig)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(d) => d
 		.Err(e) => panic ("mock server cert: " + e.ToString())

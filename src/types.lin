@@ -98,7 +98,7 @@ def AcmeAccountKey {
 	pub fun FromEd25519Seed(seed32: List[U8]) -> AcmeAccountKey ! AcmeError {
 		let kp = match crypto.Ed25519KeyPairFromSeed(seed32) {
 			.Ok(k) => k
-			.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid Ed25519 account seed: " + e))
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid Ed25519 account seed: " + e.ToString()))
 		}
 		.Ok(AcmeAccountKey{ alg: .EdDSA; ed25519Seed: seed32; ed25519Public: kp.publicKey })
 	}
@@ -128,7 +128,7 @@ def AcmeAccountKey {
 	pub fun GenerateEd25519() -> AcmeAccountKey ! AcmeError {
 		let kp = match crypto.Ed25519GenerateKey() {
 			.Ok(k) => k
-			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate Ed25519 account key: " + e))
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate Ed25519 account key: " + e.ToString()))
 		}
 		AcmeAccountKey.FromEd25519KeyPair(kp)
 	}
@@ -306,7 +306,7 @@ pub struct AcmeClientOptions {
 	pub pollIntervalMs: I64 = 200
 	pub connectTimeoutMs: I64 = 10000
 	pub ioTimeoutMs: I64 = 15000
-	pub userAgent: String = "lin-acme/0.1.0"
+	pub userAgent: String = "lin-acme/0.2.0"
 	pub customRootCasPem: String = ""
 	pub insecureSkipVerify: Bool = false
 	/// Allows plain `http://` directory/endpoint URLs ONLY on loopback hosts (`127.0.0.1`, `[::1]`, `localhost`) for testing.

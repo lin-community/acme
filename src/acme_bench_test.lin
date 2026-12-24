@@ -17,7 +17,7 @@ fun BenchSeed(tag: U8) -> List[U8] {
 fun BenchCertPem(domain: String, tag: U8) -> String {
 	let kp = match crypto.Ed25519KeyPairFromSeed(BenchSeed(tag)) {
 		.Ok(k) => k
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
 		.Ok(s) => s
@@ -28,7 +28,10 @@ fun BenchCertPem(domain: String, tag: U8) -> String {
 	let der = match asn1.BuildSelfSignedCertDer(domain, "Lin Bench CA", serial.AsSlice(), "260101000000Z", "270101000000Z", spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
 		let msg = List[U8].WithCapacity(tbs.Len())
 		msg.AppendSlice(tbs)
-		crypto.Ed25519Sign(kp.seed, msg)
+		match crypto.Ed25519Sign(kp.seed, msg) {
+			.Ok(sig) => .Ok(sig)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(d) => d
 		.Err(e) => panic e.ToString()
@@ -88,7 +91,7 @@ fun BenchComputeDns01Txt(b: ^testing.Bench) {
 fun BenchBuildCsrDer(b: ^testing.Bench) {
 	let kp = match crypto.Ed25519KeyPairFromSeed(BenchSeed(2u8)) {
 		.Ok(k) => k
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let domainSets: List[List[String]] = [["a.example.com", "www.a.example.com"], ["b.example.com", "api.b.example.com"], ["c.example.com", "cdn.c.example.com"], ["d.example.com", "app.d.example.com"]]
 	let idx: List[I64] = [0]

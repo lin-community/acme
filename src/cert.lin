@@ -34,7 +34,10 @@ pub fun BuildEd25519CsrDer(domains: List[String], kp: crypto.Ed25519KeyPair) -> 
 	match asn1.BuildCsrDer(domains[0], spki.AsSlice(), asn1.OID_ED25519, domains, (tbs: Slice[U8]) => {
 		let msg = List[U8].WithCapacity(tbs.Len())
 		msg.AppendSlice(tbs)
-		crypto.Ed25519Sign(kp.seed, msg)
+		match crypto.Ed25519Sign(kp.seed, msg) {
+			.Ok(sig) => .Ok(sig)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(der) => .Ok(der)
 		.Err(e) => .Err(AcmeError.New(.Protocol, "failed to build CSR: " + e.ToString()))

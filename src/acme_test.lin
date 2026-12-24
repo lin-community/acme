@@ -22,7 +22,7 @@ fun TestEd25519Seed(tag: U8) -> List[U8] {
 fun TestBuildSignedLeafPem(cn: String, sans: List[String], notBefore: String, notAfter: String, tag: U8) -> String {
 	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(tag)) {
 		.Ok(k) => k
-		.Err(e) => panic ("test keygen: " + e)
+		.Err(e) => panic ("test keygen: " + e.ToString())
 	}
 	let spki = match BuildEd25519SpkiDer(kp.publicKey) {
 		.Ok(s) => s
@@ -32,7 +32,10 @@ fun TestBuildSignedLeafPem(cn: String, sans: List[String], notBefore: String, no
 	let der = match asn1.BuildSelfSignedCertDer(cn, "Lin Test ACME CA", serial.AsSlice(), notBefore, notAfter, spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
 		let msg = List[U8].WithCapacity(tbs.Len())
 		msg.AppendSlice(tbs)
-		crypto.Ed25519Sign(kp.seed, msg)
+		match crypto.Ed25519Sign(kp.seed, msg) {
+			.Ok(sig) => .Ok(sig)
+			.Err(e) => .Err(e.ToString())
+		}
 	}) {
 		.Ok(d) => d
 		.Err(e) => panic ("test cert: " + e.ToString())
@@ -59,7 +62,7 @@ fun TestKeyAuthorizationAndDns01Vectors(t: ^testing.Test) {
 	// RFC 8037 §A.1 Ed25519 public key canonical JWK thumbprint (verified deterministic, unpadded base64url).
 	let pubBytes = match jwt.Base64UrlDecodeBytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo") {
 		.Ok(b) => b
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let acct = AcmeAccountKey{
 		alg: .EdDSA
@@ -84,7 +87,7 @@ fun TestKeyAuthorizationAndDns01Vectors(t: ^testing.Test) {
 fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(2u8)) {
 		.Ok(k) => k
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let acct = match AcmeAccountKey.FromEd25519KeyPair(kp) {
 		.Ok(a) => a
@@ -130,7 +133,7 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 	}
 	let p1Json = match jwt.Base64UrlDecode(p1B64) {
 		.Ok(s) => s
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	t.Assert(p1Json.Contains("\"alg\":\"EdDSA\""), "missing EdDSA alg")
 	t.Assert(p1Json.Contains("\"jwk\":"), "registration JWS must contain jwk")
@@ -141,7 +144,7 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 	// Verify Ed25519 signature over protected.payload.
 	let sigBytes = match jwt.Base64UrlDecodeBytes(s1B64) {
 		.Ok(b) => b
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let signInput = p1B64 + "." + pay1B64
 	let signBytes: List[U8] = []
@@ -178,7 +181,7 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 	t.Equal(pay2B64, "")
 	let p2Json = match jwt.Base64UrlDecode(p2B64) {
 		.Ok(s) => s
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	t.Assert(p2Json.Contains("\"kid\":\"" + kid + "\""), "post-reg JWS must contain kid")
 	t.Assert(!p2Json.Contains("\"jwk\""), "post-reg JWS must not contain jwk")
@@ -388,7 +391,7 @@ fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
 	// CSR round-trip via asn1.BuildCsrDer & ParseCsrSummary.
 	let csrKp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(15u8)) {
 		.Ok(k) => k
-		.Err(e) => panic e
+		.Err(e) => panic e.ToString()
 	}
 	let csrDer = match BuildEd25519CsrDer(["svc.example.com", "alt.example.com"], csrKp) {
 		.Ok(d) => d

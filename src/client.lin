@@ -425,7 +425,7 @@ def AcmeClient {
 	pub fun RequestCertificate(var self, domains: List[String], hook: ChallengeHook) -> AcmeCertificate ! AcmeError {
 		let certKp = match crypto.Ed25519GenerateKey() {
 			.Ok(k) => k
-			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate certificate Ed25519 key: " + e))
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate certificate Ed25519 key: " + e.ToString()))
 		}
 		let csrDer = match BuildEd25519CsrDer(domains, certKp) {
 			.Ok(d) => d

@@ -94,7 +94,7 @@ fun SignJwsInput(accountKey: AcmeAccountKey, signingInput: String) -> List[U8] !
 			let msg = ListFromSlice(signingInput.Bytes())
 			match crypto.Ed25519Sign(accountKey.ed25519Seed, msg) {
 				.Ok(sig) => .Ok(sig)
-				.Err(e) => .Err(AcmeError.New(.Protocol, "EdDSA JWS signing failed: " + e))
+				.Err(e) => .Err(AcmeError.New(.Protocol, "EdDSA JWS signing failed: " + e.ToString()))
 			}
 		}
 		.ES256 => {
