@@ -1,6 +1,62 @@
 //! Core RFC 8555 ACME v2 data structures, limits, key types, and challenge hooks.
 
-import crypto
+import std.crypto
+import std.rand
+
+/// Ed25519 key pair (32-byte private seed and 32-byte public key).
+pub struct Ed25519KeyPair {
+	pub seed: List[U8]
+	pub publicKey: List[U8]
+}
+
+fun SliceToArray32(src: Slice[U8]) -> Array[U8, 32] {
+	var out = Array[U8, 32].Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = src[i]
+		i += 1
+	}
+	out
+}
+
+def Ed25519KeyPair {
+	/// Derives an Ed25519 key pair from a 32-byte seed.
+	pub fun FromSeed(seed32: List[U8]) -> Ed25519KeyPair ! AcmeError {
+		if seed32.Len() != 32 {
+			return .Err(AcmeError.New(.Protocol, "Ed25519 seed must be 32 bytes"))
+		}
+		let seedArr = SliceToArray32(seed32.AsSlice())
+		let pubArr = crypto.Ed25519PublicKey(seedArr)
+		crypto.Zeroize(seedArr.AsSlice())
+		let seedCopy = List[U8].WithCapacity(32)
+		seedCopy.AppendSlice(seed32.AsSlice())
+		let pubList = List[U8].WithCapacity(32)
+		pubList.AppendSlice(pubArr.AsSlice())
+		.Ok(Ed25519KeyPair{ seed: seedCopy; publicKey: pubList })
+	}
+
+	/// Generates a fresh random Ed25519 key pair using the OS CSPRNG.
+	pub fun Generate() -> Ed25519KeyPair ! AcmeError {
+		let seed = match rand.Bytes(32) {
+			.Ok(b) => b
+			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to read OS entropy: " + e.ToString()))
+		}
+		Ed25519KeyPair.FromSeed(seed)
+	}
+
+	/// Signs `message` with this Ed25519 key pair, returning the 64-byte signature.
+	pub fun Sign(self, message: Slice[U8]) -> List[U8] ! AcmeError {
+		if self.seed.Len() != 32 {
+			return .Err(AcmeError.New(.Protocol, "Ed25519 seed must be 32 bytes"))
+		}
+		let seedArr = SliceToArray32(self.seed.AsSlice())
+		let sigArr = crypto.Ed25519Sign(seedArr, message)
+		crypto.Zeroize(seedArr.AsSlice())
+		let out = List[U8].WithCapacity(64)
+		out.AppendSlice(sigArr.AsSlice())
+		.Ok(out)
+	}
+}
 
 /// Hard budgets controlling untrusted ACME server responses and retry/polling loops.
 pub struct AcmeLimits {
@@ -96,15 +152,15 @@ pub struct AcmeAccountKey {
 def AcmeAccountKey {
 	/// Constructs an `EdDSA` account key from a 32-byte Ed25519 seed.
 	pub fun FromEd25519Seed(seed32: List[U8]) -> AcmeAccountKey ! AcmeError {
-		let kp = match crypto.Ed25519KeyPairFromSeed(seed32) {
+		let kp = match Ed25519KeyPair.FromSeed(seed32) {
 			.Ok(k) => k
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "invalid Ed25519 account seed: " + e.ToString()))
 		}
-		.Ok(AcmeAccountKey{ alg: .EdDSA; ed25519Seed: seed32; ed25519Public: kp.publicKey })
+		.Ok(AcmeAccountKey{ alg: .EdDSA; ed25519Seed: kp.seed; ed25519Public: kp.publicKey })
 	}
 
-	/// Constructs an `EdDSA` account key from an existing `crypto.Ed25519KeyPair`.
-	pub fun FromEd25519KeyPair(kp: crypto.Ed25519KeyPair) -> AcmeAccountKey ! AcmeError {
+	/// Constructs an `EdDSA` account key from an existing `Ed25519KeyPair`.
+	pub fun FromEd25519KeyPair(kp: Ed25519KeyPair) -> AcmeAccountKey ! AcmeError {
 		if kp.seed.Len() != 32 || kp.publicKey.Len() != 32 {
 			return .Err(AcmeError.New(.Protocol, "invalid Ed25519 key pair length"))
 		}
@@ -112,7 +168,11 @@ def AcmeAccountKey {
 	}
 
 	/// Constructs an `ES256` (P-256) account key backed by an external signing callback.
-	pub fun FromEs256Callback(x32: List[U8], y32: List[U8], signFn: (Slice[U8]) -> List[U8] ! String) -> AcmeAccountKey ! AcmeError {
+	pub fun FromEs256Callback(
+		x32: List[U8],
+		y32: List[U8],
+		signFn: (Slice[U8]) -> List[U8] ! String,
+	) -> AcmeAccountKey ! AcmeError {
 		if x32.Len() != 32 || y32.Len() != 32 {
 			return .Err(AcmeError.New(.Protocol, "P-256 JWK coordinates x and y must be 32 bytes each"))
 		}
@@ -126,7 +186,7 @@ def AcmeAccountKey {
 
 	/// Generates a fresh random `EdDSA` (Ed25519) account key using the OS CSPRNG.
 	pub fun GenerateEd25519() -> AcmeAccountKey ! AcmeError {
-		let kp = match crypto.Ed25519GenerateKey() {
+		let kp = match Ed25519KeyPair.Generate() {
 			.Ok(k) => k
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate Ed25519 account key: " + e.ToString()))
 		}

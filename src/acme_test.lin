@@ -1,9 +1,8 @@
 @file:When(BuildTarget.IS_TEST)
 
 import asn1
-import crypto
 import jwt
-import std.encoding
+import std.crypto
 import std.hash
 import std.json
 import std.testing
@@ -20,7 +19,7 @@ fun TestEd25519Seed(tag: U8) -> List[U8] {
 }
 
 fun TestBuildSignedLeafPem(cn: String, sans: List[String], notBefore: String, notAfter: String, tag: U8) -> String {
-	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(tag)) {
+	let kp = match Ed25519KeyPair.FromSeed(TestEd25519Seed(tag)) {
 		.Ok(k) => k
 		.Err(e) => panic ("test keygen: " + e.ToString())
 	}
@@ -29,14 +28,24 @@ fun TestBuildSignedLeafPem(cn: String, sans: List[String], notBefore: String, no
 		.Err(e) => panic ("test spki: " + e.ToString())
 	}
 	let serial: List[U8] = [0x01u8, 0x02u8, 0x03u8, tag]
-	let der = match asn1.BuildSelfSignedCertDer(cn, "Lin Test ACME CA", serial.AsSlice(), notBefore, notAfter, spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
-		let msg = List[U8].WithCapacity(tbs.Len())
-		msg.AppendSlice(tbs)
-		match crypto.Ed25519Sign(kp.seed, msg) {
-			.Ok(sig) => .Ok(sig)
-			.Err(e) => .Err(e.ToString())
-		}
-	}) {
+	let der = match asn1.BuildSelfSignedCertDer(
+		cn,
+		"Lin Test ACME CA",
+		serial.AsSlice(),
+		notBefore,
+		notAfter,
+		spki.AsSlice(),
+		asn1.OID_ED25519,
+		sans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+		(tbs: Slice[U8]) => {
+			match kp.Sign(tbs) {
+				.Ok(sig) => .Ok(sig)
+				.Err(e) => .Err(e.ToString())
+			}
+		},
+	) {
 		.Ok(d) => d
 		.Err(e) => panic ("test cert: " + e.ToString())
 	}
@@ -73,7 +82,7 @@ fun TestKeyAuthorizationAndDns01Vectors(t: ^testing.Test) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	t.Equal(canon, "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}")
+	t.Equal(canon, #"{"crv":"Ed25519","kty":"OKP","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#)
 	let tp = match ComputeJwkThumbprint(acct) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
@@ -85,7 +94,7 @@ fun TestKeyAuthorizationAndDns01Vectors(t: ^testing.Test) {
 
 @Test
 fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
-	let kp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(2u8)) {
+	let kp = match Ed25519KeyPair.FromSeed(TestEd25519Seed(2u8)) {
 		.Ok(k) => k
 		.Err(e) => panic e.ToString()
 	}
@@ -102,7 +111,7 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	let doc1 = match json.JsonValue.Parse(jwsJwk) {
+	let doc1 = match json.Value.Parse(jwsJwk) {
 		.Ok(v) => v
 		.Err(e) => panic e.ToString()
 	}
@@ -135,11 +144,11 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	t.Assert(p1Json.Contains("\"alg\":\"EdDSA\""), "missing EdDSA alg")
-	t.Assert(p1Json.Contains("\"jwk\":"), "registration JWS must contain jwk")
-	t.Assert(!p1Json.Contains("\"kid\""), "registration JWS must not contain kid")
-	t.Assert(p1Json.Contains("\"nonce\":\"" + nonce + "\""), "missing nonce")
-	t.Assert(p1Json.Contains("\"url\":\"" + url + "\""), "missing url")
+	t.Assert(p1Json.Contains(#""alg":"EdDSA""#), "missing EdDSA alg")
+	t.Assert(p1Json.Contains(#""jwk":"#), "registration JWS must contain jwk")
+	t.Assert(!p1Json.Contains(#""kid""#), "registration JWS must not contain kid")
+	t.Assert(p1Json.Contains(#""nonce":""# + nonce + "\""), "missing nonce")
+	t.Assert(p1Json.Contains(#""url":""# + url + "\""), "missing url")
 
 	// Verify Ed25519 signature over protected.payload.
 	let sigBytes = match jwt.Base64UrlDecodeBytes(s1B64) {
@@ -147,9 +156,16 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 	let signInput = p1B64 + "." + pay1B64
-	let signBytes: List[U8] = []
-	signBytes.AppendSlice(signInput.Bytes())
-	t.Assert(crypto.Ed25519Verify(kp.publicKey, signBytes, sigBytes), "Ed25519 JWS signature must verify")
+	var sigArr = Array[U8, 64].Zero()
+	var si: I64 = 0
+	for si < 64 {
+		sigArr[si] = sigBytes[si]
+		si += 1
+	}
+	t.Assert(
+		crypto.Ed25519Verify(SliceToArray32(kp.publicKey.AsSlice()), signInput.Bytes(), sigArr),
+		"Ed25519 JWS signature must verify",
+	)
 
 	// Post-registration POST-as-GET path: uses kid, MUST NOT contain jwk, empty payload.
 	let kid = "https://acme.example/acct/42"
@@ -157,7 +173,7 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	let obj2 = match json.JsonValue.Parse(jwsKid) {
+	let obj2 = match json.Value.Parse(jwsKid) {
 		.Ok(v) => match v {
 			.Obj(m) => m
 			_ => panic "expected JWS object"
@@ -183,8 +199,8 @@ fun TestJwsStrictJwkAndKidSwitching(t: ^testing.Test) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
 	}
-	t.Assert(p2Json.Contains("\"kid\":\"" + kid + "\""), "post-reg JWS must contain kid")
-	t.Assert(!p2Json.Contains("\"jwk\""), "post-reg JWS must not contain jwk")
+	t.Assert(p2Json.Contains(#""kid":""# + kid + "\""), "post-reg JWS must contain kid")
+	t.Assert(!p2Json.Contains(#""jwk""#), "post-reg JWS must not contain jwk")
 
 	// Empty nonce must be rejected.
 	let emptyNonceErr = match BuildAcmeJws(acct, kid, "", url, "{}") {
@@ -217,7 +233,7 @@ fun TestEs256JwsCallback(t: ^testing.Test) {
 		.Err(e) => panic e.ToString()
 	}
 	t.Equal(*called, 1)
-	t.Assert(jws.Contains("\"protected\":"), "ES256 JWS missing protected")
+	t.Assert(jws.Contains(#""protected":"#), "ES256 JWS missing protected")
 	let tp = match ComputeJwkThumbprint(acct) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
@@ -241,7 +257,7 @@ fun TestEs256JwsCallback(t: ^testing.Test) {
 
 @Test
 fun TestDirectoryOrderAuthzAndNeedsRenewal(t: ^testing.Test) {
-	let dirJson = "{\"newNonce\":\"https://acme.example/n\",\"newAccount\":\"https://acme.example/a\",\"newOrder\":\"https://acme.example/o\"}"
+	let dirJson = #"{"newNonce":"https://acme.example/n","newAccount":"https://acme.example/a","newOrder":"https://acme.example/o"}"#
 	let dir = match ParseDirectory(dirJson, 4096, false) {
 		.Ok(d) => d
 		.Err(e) => panic e.ToString()
@@ -250,7 +266,7 @@ fun TestDirectoryOrderAuthzAndNeedsRenewal(t: ^testing.Test) {
 	t.Equal(dir.newAccount, "https://acme.example/a")
 	t.Equal(dir.newOrder, "https://acme.example/o")
 
-	let orderJson = "{\"status\":\"pending\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"app.example.com\"}],\"authorizations\":[\"https://acme.example/az/1\"],\"finalize\":\"https://acme.example/fin/1\"}"
+	let orderJson = #"{"status":"pending","identifiers":[{"type":"dns","value":"app.example.com"}],"authorizations":["https://acme.example/az/1"],"finalize":"https://acme.example/fin/1"}"#
 	let order = match ParseOrderResponse(orderJson, "https://acme.example/ord/1", 4096) {
 		.Ok(o) => o
 		.Err(e) => panic e.ToString()
@@ -259,7 +275,7 @@ fun TestDirectoryOrderAuthzAndNeedsRenewal(t: ^testing.Test) {
 	t.Equal(order.authorizations.Len(), 1)
 	t.Equal(order.finalizeUrl, "https://acme.example/fin/1")
 
-	let authzJson = "{\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.com\"},\"status\":\"pending\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"https://acme.example/ch/1\",\"status\":\"pending\",\"token\":\"tok_ABC-123\"},{\"type\":\"dns-01\",\"url\":\"https://acme.example/ch/2\",\"status\":\"pending\",\"token\":\"tok_DNS-456\"}]}"
+	let authzJson = #"{"identifier":{"type":"dns","value":"app.example.com"},"status":"pending","challenges":[{"type":"http-01","url":"https://acme.example/ch/1","status":"pending","token":"tok_ABC-123"},{"type":"dns-01","url":"https://acme.example/ch/2","status":"pending","token":"tok_DNS-456"}]}"#
 	let authz = match ParseAuthorizationResponse(authzJson, "https://acme.example/az/1", 4096) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
@@ -314,7 +330,7 @@ fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
 	t.Assert(remoteHttpErr, "non-loopback http:// must still be rejected")
 
 	// Directory with non-https endpoint inside JSON must be rejected.
-	let badDirJson = "{\"newNonce\":\"http://acme.example/n\",\"newAccount\":\"https://acme.example/a\",\"newOrder\":\"https://acme.example/o\"}"
+	let badDirJson = #"{"newNonce":"http://acme.example/n","newAccount":"https://acme.example/a","newOrder":"https://acme.example/o"}"#
 	let badDirErr = match ParseDirectory(badDirJson, 4096, false) {
 		.Ok(_) => false
 		.Err(e) => e.kind == .InvalidUrl
@@ -369,7 +385,13 @@ fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
 	t.Assert(tokErr, "unsafe challenge token must be rejected")
 
 	// SAN mismatch & valid wildcard SAN matching.
-	let pem = TestBuildSignedLeafPem("good.example.com", ["good.example.com", "*.sub.example.com"], "260101000000Z", "270101000000Z", 9u8)
+	let pem = TestBuildSignedLeafPem(
+		"good.example.com",
+		["good.example.com", "*.sub.example.com"],
+		"260101000000Z",
+		"270101000000Z",
+		9u8,
+	)
 	let okSummary = match ParseAndValidateCertChain(pem, ["good.example.com", "api.sub.example.com"], 1770000000, 65536) {
 		.Ok(s) => s
 		.Err(e) => panic e.ToString()
@@ -389,7 +411,7 @@ fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
 	t.Assert(expiredErr, "expired cert must fail with .CertMismatch")
 
 	// CSR round-trip via asn1.BuildCsrDer & ParseCsrSummary.
-	let csrKp = match crypto.Ed25519KeyPairFromSeed(TestEd25519Seed(15u8)) {
+	let csrKp = match Ed25519KeyPair.FromSeed(TestEd25519Seed(15u8)) {
 		.Ok(k) => k
 		.Err(e) => panic e.ToString()
 	}
@@ -407,7 +429,7 @@ fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
 
 @Test
 fun TestBadNonceProblemClassification(t: ^testing.Test) {
-	let body = "{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"JWS has an invalid anti-replay nonce\",\"status\":400}"
+	let body = #"{"type":"urn:ietf:params:acme:error:badNonce","detail":"JWS has an invalid anti-replay nonce","status":400}"#
 	let err = ErrorFromProblem(400, body)
 	t.Assert(err.kind == .BadNonce, "expected BadNonce kind")
 	t.Assert(err.IsBadNonce(), "expected IsBadNonce() == true")

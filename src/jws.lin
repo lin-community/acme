@@ -1,8 +1,8 @@
 //! RFC 8555 §6.2 JWS flattened JSON serialization, RFC 7638 JWK thumbprint,
 //! key authorization, and DNS-01 TXT value derivation.
 
-import crypto
 import jwt
+import std.crypto
 import std.hash
 import std.json
 
@@ -20,7 +20,7 @@ pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> String ! AcmeError
 				return .Err(AcmeError.New(.Protocol, "EdDSA public key must be 32 bytes"))
 			}
 			let x = jwt.Base64UrlEncodeBytes(accountKey.ed25519Public)
-			.Ok("{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"" + x + "\"}")
+			.Ok(#"{"crv":"Ed25519","kty":"OKP","x":""# + x + "\"}")
 		}
 		.ES256 => {
 			if accountKey.p256X.Len() != 32 || accountKey.p256Y.Len() != 32 {
@@ -28,7 +28,7 @@ pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> String ! AcmeError
 			}
 			let x = jwt.Base64UrlEncodeBytes(accountKey.p256X)
 			let y = jwt.Base64UrlEncodeBytes(accountKey.p256Y)
-			.Ok("{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + x + "\",\"y\":\"" + y + "\"}")
+			.Ok(#"{"crv":"P-256","kty":"EC","x":""# + x + #"","y":""# + y + "\"}")
 		}
 	}
 }
@@ -56,7 +56,14 @@ pub fun ComputeDns01Txt(keyAuth: String) -> String {
 	jwt.Base64UrlEncodeBytes(digestList)
 }
 
-fun BuildJwsProtectedHeaderJson(alg: AcmeKeyAlg, nonce: String, url: String, useJwk: Bool, jwkJson: String, kid: String) -> String ! AcmeError {
+fun BuildJwsProtectedHeaderJson(
+	alg: AcmeKeyAlg,
+	nonce: String,
+	url: String,
+	useJwk: Bool,
+	jwkJson: String,
+	kid: String,
+) -> String ! AcmeError {
 	if nonce.Len() == 0 {
 		return .Err(AcmeError.New(.BadNonce, "JWS protected header requires non-empty nonce"))
 	}
@@ -70,20 +77,20 @@ fun BuildJwsProtectedHeaderJson(alg: AcmeKeyAlg, nonce: String, url: String, use
 		return .Err(AcmeError.New(.Protocol, "RFC 8555 requires 'kid' when 'jwk' is omitted"))
 	}
 	let sb = StringBuilder.WithCapacity(256)
-	sb.Append("{\"alg\":\"")
+	sb.Append(#"{"alg":""#)
 	sb.Append(alg.ToString())
 	if useJwk {
-		sb.Append("\",\"jwk\":")
+		sb.Append(#"","jwk":"#)
 		sb.Append(jwkJson)
-		sb.Append(",\"nonce\":")
+		sb.Append(#","nonce":"#)
 	} else {
-		sb.Append("\",\"kid\":")
-		sb.Append(json.JsonValue.Str(kid).Stringify())
-		sb.Append(",\"nonce\":")
+		sb.Append(#"","kid":"#)
+		sb.Append(json.Value.Str(kid).Stringify())
+		sb.Append(#","nonce":"#)
 	}
-	sb.Append(json.JsonValue.Str(nonce).Stringify())
-	sb.Append(",\"url\":")
-	sb.Append(json.JsonValue.Str(url).Stringify())
+	sb.Append(json.Value.Str(nonce).Stringify())
+	sb.Append(#","url":"#)
+	sb.Append(json.Value.Str(url).Stringify())
 	sb.Append("}")
 	.Ok(sb.Build())
 }
@@ -91,11 +98,15 @@ fun BuildJwsProtectedHeaderJson(alg: AcmeKeyAlg, nonce: String, url: String, use
 fun SignJwsInput(accountKey: AcmeAccountKey, signingInput: String) -> List[U8] ! AcmeError {
 	match accountKey.alg {
 		.EdDSA => {
-			let msg = ListFromSlice(signingInput.Bytes())
-			match crypto.Ed25519Sign(accountKey.ed25519Seed, msg) {
-				.Ok(sig) => .Ok(sig)
-				.Err(e) => .Err(AcmeError.New(.Protocol, "EdDSA JWS signing failed: " + e.ToString()))
+			if accountKey.ed25519Seed.Len() != 32 {
+				return .Err(AcmeError.New(.Protocol, "EdDSA JWS signing failed: Ed25519 seed must be 32 bytes"))
 			}
+			let seedArr = SliceToArray32(accountKey.ed25519Seed.AsSlice())
+			let sigArr = crypto.Ed25519Sign(seedArr, signingInput.Bytes())
+			crypto.Zeroize(seedArr.AsSlice())
+			let sig = List[U8].WithCapacity(64)
+			sig.AppendSlice(sigArr.AsSlice())
+			.Ok(sig)
 		}
 		.ES256 => {
 			match accountKey.signFn(signingInput.Bytes()) {
@@ -114,7 +125,12 @@ fun SignJwsInput(accountKey: AcmeAccountKey, signingInput: String) -> List[U8] !
 /// Builds an RFC 8555 §6.2 Flattened JWS JSON payload using embedded `jwk` (for `newAccount` / `revokeCert`).
 ///
 /// Pass `payloadJson = ""` to construct a POST-as-GET body (empty `payload` field).
-pub fun BuildAcmeJwsWithJwk(accountKey: AcmeAccountKey, nonce: String, url: String, payloadJson: String) -> String ! AcmeError {
+pub fun BuildAcmeJwsWithJwk(
+	accountKey: AcmeAccountKey,
+	nonce: String,
+	url: String,
+	payloadJson: String,
+) -> String ! AcmeError {
 	let jwkJson = match CanonicalPublicJwkJson(accountKey) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
@@ -124,37 +140,57 @@ pub fun BuildAcmeJwsWithJwk(accountKey: AcmeAccountKey, nonce: String, url: Stri
 		.Err(e) => return .Err(e)
 	}
 	let protectedB64 = jwt.Base64UrlEncode(protectedJson)
-	let payloadB64 = if payloadJson.Len() == 0 { "" } else { jwt.Base64UrlEncode(payloadJson) }
+	let payloadB64 = if payloadJson.Len() == 0 {
+		""
+	} else {
+		jwt.Base64UrlEncode(payloadJson)
+	}
 	let signingInput = protectedB64 + "." + payloadB64
 	let sig = match SignJwsInput(accountKey, signingInput) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
 	let sigB64 = jwt.Base64UrlEncodeBytes(sig)
-	.Ok("{\"protected\":\"" + protectedB64 + "\",\"payload\":\"" + payloadB64 + "\",\"signature\":\"" + sigB64 + "\"}")
+	.Ok(#"{"protected":""# + protectedB64 + #"","payload":""# + payloadB64 + #"","signature":""# + sigB64 + "\"}")
 }
 
 /// Builds an RFC 8555 §6.2 Flattened JWS JSON payload using account URL `kid` (strictly omitting `jwk`).
 ///
 /// Pass `payloadJson = ""` to construct a POST-as-GET body (empty `payload` field).
-pub fun BuildAcmeJwsWithKid(accountKey: AcmeAccountKey, kid: String, nonce: String, url: String, payloadJson: String) -> String ! AcmeError {
+pub fun BuildAcmeJwsWithKid(
+	accountKey: AcmeAccountKey,
+	kid: String,
+	nonce: String,
+	url: String,
+	payloadJson: String,
+) -> String ! AcmeError {
 	let protectedJson = match BuildJwsProtectedHeaderJson(accountKey.alg, nonce, url, false, "", kid) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
 	let protectedB64 = jwt.Base64UrlEncode(protectedJson)
-	let payloadB64 = if payloadJson.Len() == 0 { "" } else { jwt.Base64UrlEncode(payloadJson) }
+	let payloadB64 = if payloadJson.Len() == 0 {
+		""
+	} else {
+		jwt.Base64UrlEncode(payloadJson)
+	}
 	let signingInput = protectedB64 + "." + payloadB64
 	let sig = match SignJwsInput(accountKey, signingInput) {
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
 	let sigB64 = jwt.Base64UrlEncodeBytes(sig)
-	.Ok("{\"protected\":\"" + protectedB64 + "\",\"payload\":\"" + payloadB64 + "\",\"signature\":\"" + sigB64 + "\"}")
+	.Ok(#"{"protected":""# + protectedB64 + #"","payload":""# + payloadB64 + #"","signature":""# + sigB64 + "\"}")
 }
 
 /// Builds an RFC 8555 JWS switching strictly between `jwk` (when `kid == ""`) and `kid` (when non-empty).
-pub fun BuildAcmeJws(accountKey: AcmeAccountKey, kid: String, nonce: String, url: String, payloadJson: String) -> String ! AcmeError {
+pub fun BuildAcmeJws(
+	accountKey: AcmeAccountKey,
+	kid: String,
+	nonce: String,
+	url: String,
+	payloadJson: String,
+) -> String ! AcmeError {
 	if kid.Len() == 0 {
 		BuildAcmeJwsWithJwk(accountKey, nonce, url, payloadJson)
 	} else {

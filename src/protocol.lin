@@ -90,7 +90,9 @@ pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeErro
 			.Ok(h) => h
 			.Err(e) => return .Err(e)
 		}
-		if IsLoopbackHost(host) { return .Ok(.()) }
+		if IsLoopbackHost(host) {
+			return .Ok(.())
+		}
 		return .Err(AcmeError.New(.InvalidUrl, "plain http:// is forbidden for non-loopback host: " + host))
 	}
 	.Err(AcmeError.New(.InvalidUrl, "ACME URL must use https:// scheme: " + url))
@@ -124,14 +126,18 @@ fun IsIpv4Literal(s: String) -> Bool {
 	for i < s.Len() {
 		let b = s.ByteAt(i)
 		if b == b'.' {
-			if digits == 0 || val > 255 { return false }
+			if digits == 0 || val > 255 {
+				return false
+			}
 			dots += 1
 			val = 0
 			digits = 0
 		} else if b >= b'0' && b <= b'9' {
 			val = val * 10 + (b - b'0') as I64
 			digits += 1
-			if digits > 3 || val > 255 { return false }
+			if digits > 3 || val > 255 {
+				return false
+			}
 		} else {
 			return false
 		}
@@ -141,28 +147,32 @@ fun IsIpv4Literal(s: String) -> Bool {
 }
 
 fun IsIpv6Literal(s: String) -> Bool {
-	if !s.Contains(":") { return false }
+	if !s.Contains(":") {
+		return false
+	}
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		let ok = b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b == b':' || b == b'.'
-		if !ok { return false }
+		let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || b == b':' || b == b'.'
+		if !ok {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
-fun ParseAcmeJson(raw: String, maxBytes: I64) -> json.JsonValue ! AcmeError {
+fun ParseAcmeJson(raw: String, maxBytes: I64) -> json.Value ! AcmeError {
 	if raw.Len() > maxBytes {
 		return .Err(AcmeError.New(.LimitExceeded, "ACME JSON response exceeds maxResponseBytes"))
 	}
-	match json.JsonValue.ParseWith(raw, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: 64 }) {
+	match json.Value.ParseWith(raw, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 64 }) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(AcmeError.New(.Protocol, "invalid ACME JSON: " + e.ToString()))
 	}
 }
 
-fun RequireStrField(obj: Map[String, json.JsonValue], key: String) -> String ! AcmeError {
+fun RequireStrField(obj: Map[String, json.Value], key: String) -> String ! AcmeError {
 	match obj.Get(key) {
 		.Some(v) => match v {
 			.Str(s) => {
@@ -177,7 +187,7 @@ fun RequireStrField(obj: Map[String, json.JsonValue], key: String) -> String ! A
 	}
 }
 
-fun OptionalStrField(obj: Map[String, json.JsonValue], key: String) -> String {
+fun OptionalStrField(obj: Map[String, json.Value], key: String) -> String {
 	match obj.Get(key) {
 		.Some(v) => match v {
 			.Str(s) => s
@@ -258,17 +268,31 @@ pub fun ParseProblemDocument(jsonStr: String, fallbackStatus: I64) -> AcmeProble
 /// Converts an HTTP error response into a structured `AcmeError`, classifying `badNonce`.
 pub fun ErrorFromProblem(status: I64, body: String) -> AcmeError {
 	let p = ParseProblemDocument(body, status)
-	let kind: AcmeErrorKind = if p.problemType == "urn:ietf:params:acme:error:badNonce" { .BadNonce } else { .Protocol }
+	let kind: AcmeErrorKind = if p.problemType == "urn:ietf:params:acme:error:badNonce" {
+		.BadNonce
+	} else {
+		.Protocol
+	}
 	AcmeError.NewProblem(kind, p.status, p.problemType, p.detail)
 }
 
 /// Parses an RFC 8555 order status string.
 pub fun ParseOrderStatus(status: String) -> AcmeOrderStatus ! AcmeError {
-	if status == "pending" { return .Ok(.Pending) }
-	if status == "ready" { return .Ok(.Ready) }
-	if status == "processing" { return .Ok(.Processing) }
-	if status == "valid" { return .Ok(.Valid) }
-	if status == "invalid" { return .Ok(.Invalid) }
+	if status == "pending" {
+		return .Ok(.Pending)
+	}
+	if status == "ready" {
+		return .Ok(.Ready)
+	}
+	if status == "processing" {
+		return .Ok(.Processing)
+	}
+	if status == "valid" {
+		return .Ok(.Valid)
+	}
+	if status == "invalid" {
+		return .Ok(.Invalid)
+	}
 	.Err(AcmeError.New(.Protocol, "unknown ACME order status: " + status))
 }
 
@@ -441,7 +465,8 @@ pub fun ValidateChallengeToken(token: String) -> Unit ! AcmeError {
 	var i: I64 = 0
 	for i < token.Len() {
 		let b = token.ByteAt(i)
-		let ok = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_'
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_'
 		if !ok {
 			return .Err(AcmeError.New(.ChallengeFailed, "invalid character in ACME challenge token"))
 		}
@@ -469,22 +494,22 @@ pub fun SelectChallenge(authz: AcmeAuthorization, preferredType: AcmeChallengeTy
 
 /// Builds the JSON payload for `newAccount`.
 pub fun BuildNewAccountPayload(contact: List[String], termsOfServiceAgreed: Bool, onlyReturnExisting: Bool) -> String {
-	var obj: Map[String, json.JsonValue] = [:]
+	let obj: Map[String, json.Value] = [:]
 	if onlyReturnExisting {
-		obj.Set("onlyReturnExisting", json.JsonValue.Bool(true))
+		obj.Set("onlyReturnExisting", json.Value.Bool(true))
 	} else {
-		obj.Set("termsOfServiceAgreed", json.JsonValue.Bool(termsOfServiceAgreed))
+		obj.Set("termsOfServiceAgreed", json.Value.Bool(termsOfServiceAgreed))
 		if contact.Len() > 0 {
-			let items: List[json.JsonValue] = []
+			let items: List[json.Value] = []
 			var i: I64 = 0
 			for i < contact.Len() {
-				items.Push(json.JsonValue.Str(contact[i]))
+				items.Push(json.Value.Str(contact[i]))
 				i += 1
 			}
-			obj.Set("contact", json.JsonValue.Arr(items))
+			obj.Set("contact", json.Value.Arr(items))
 		}
 	}
-	json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true })
+	json.Value.Obj(obj).StringifyWith(json.StringifyConfig{ sortKeys: true })
 }
 
 /// Builds the JSON payload for `newOrder` after validating every requested domain/IP.
@@ -492,25 +517,25 @@ pub fun BuildNewOrderPayload(domains: List[String]) -> String ! AcmeError {
 	if domains.Len() == 0 {
 		return .Err(AcmeError.New(.Protocol, "ACME order requires at least one domain"))
 	}
-	let idents: List[json.JsonValue] = []
+	let idents: List[json.Value] = []
 	var i: I64 = 0
 	for i < domains.Len() {
 		let ident = match ValidateDomain(domains[i]) {
 			.Ok(id) => id
 			.Err(e) => return .Err(e)
 		}
-		var im: Map[String, json.JsonValue] = [:]
-		im.Set("type", json.JsonValue.Str(ident.kind))
-		im.Set("value", json.JsonValue.Str(ident.value))
-		idents.Push(json.JsonValue.Obj(im))
+		let im: Map[String, json.Value] = [:]
+		im.Set("type", json.Value.Str(ident.kind))
+		im.Set("value", json.Value.Str(ident.value))
+		idents.Push(json.Value.Obj(im))
 		i += 1
 	}
-	var obj: Map[String, json.JsonValue] = [:]
-	obj.Set("identifiers", json.JsonValue.Arr(idents))
-	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+	let obj: Map[String, json.Value] = [:]
+	obj.Set("identifiers", json.Value.Arr(idents))
+	.Ok(json.Value.Obj(obj).StringifyWith(json.StringifyConfig{ sortKeys: true }))
 }
 
 /// Builds the JSON payload for order finalization (`{"csr":"<base64url(der)>"}`).
 pub fun BuildFinalizePayload(csrDer: List[U8]) -> String {
-	"{\"csr\":\"" + jwt.Base64UrlEncodeBytes(csrDer) + "\"}"
+	#"{"csr":""# + jwt.Base64UrlEncodeBytes(csrDer) + "\"}"
 }

@@ -6,7 +6,6 @@
 @file:When(BuildTarget.HAS_NET)
 
 import asn1
-import crypto
 import grove.err
 import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
 import std.time
@@ -180,9 +179,14 @@ def AcmeClient {
 		let loaded = (*self.state).loadedDirectory
 		let cached = (*self.state).directory
 		self.ReleaseLock()
-		if loaded { return .Ok(cached) }
+		if loaded {
+			return .Ok(cached)
+		}
 		// Network I/O strictly outside lock.
-		let resp = match self.httpClient.Request("GET", self.directoryUrl).Header("Accept", "application/json").Send() {
+		let resp = match self.httpClient
+			.Request("GET", self.directoryUrl)
+			.Header("Accept", "application/json")
+			.Send() {
 			.Ok(r) => r
 			.Err(e) => return .Err(MapGroveError(e))
 		}
@@ -191,7 +195,9 @@ def AcmeClient {
 			.Err(e) => return .Err(e)
 		}
 		self.SaveNonce(resp)
-		if !resp.Ok() { return .Err(ErrorFromProblem(resp.status, resp.Text())) }
+		if !resp.Ok() {
+			return .Err(ErrorFromProblem(resp.status, resp.Text()))
+		}
 		let dir = match ParseDirectory(resp.Text(), self.opts.limits.maxResponseBytes, self.opts.allowLoopbackHttp) {
 			.Ok(d) => d
 			.Err(e) => return .Err(e)
@@ -228,11 +234,21 @@ def AcmeClient {
 
 	fun NextNonce(self, newNonceUrl: String) -> String ! AcmeError {
 		let cached = self.PopCachedNonce()
-		if cached.Len() > 0 { return .Ok(cached) }
+		if cached.Len() > 0 {
+			return .Ok(cached)
+		}
 		self.FetchNonce(newNonceUrl)
 	}
 
-	fun SignedPost(self, newNonceUrl: String, url: String, payloadJson: String, useJwk: Bool, kid: String, accept: String) -> gh.Response ! AcmeError {
+	fun SignedPost(
+		self,
+		newNonceUrl: String,
+		url: String,
+		payloadJson: String,
+		useJwk: Bool,
+		kid: String,
+		accept: String,
+	) -> gh.Response ! AcmeError {
 		match ValidateAcmeUrl(url, self.opts.allowLoopbackHttp) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
@@ -255,7 +271,10 @@ def AcmeClient {
 					.Err(e) => return .Err(e)
 				}
 			}
-			let req = self.httpClient.Request("POST", url).Header("Accept", accept).BytesBody("application/jose+json", StringToBytes(jws))
+			let req = self.httpClient
+				.Request("POST", url)
+				.Header("Accept", accept)
+				.BytesBody("application/jose+json", StringToBytes(jws))
 			let resp = match req.Send() {
 				.Ok(r) => r
 				.Err(e) => return .Err(MapGroveError(e))
@@ -265,7 +284,9 @@ def AcmeClient {
 				.Err(e) => return .Err(e)
 			}
 			self.SaveNonce(resp)
-			if resp.Ok() { return .Ok(resp) }
+			if resp.Ok() {
+				return .Ok(resp)
+			}
 			let acmeErr = ErrorFromProblem(resp.status, resp.Text())
 			if acmeErr.IsBadNonce() && attempt < maxRetries {
 				attempt += 1
@@ -344,7 +365,13 @@ def AcmeClient {
 		}
 	}
 
-	fun FulfillAuthorization(self, dir: AcmeDirectory, kid: String, authzUrl: String, hook: ChallengeHook) -> Unit ! AcmeError {
+	fun FulfillAuthorization(
+		self,
+		dir: AcmeDirectory,
+		kid: String,
+		authzUrl: String,
+		hook: ChallengeHook,
+	) -> Unit ! AcmeError {
 		match ValidateAcmeUrl(authzUrl, self.opts.allowLoopbackHttp) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
@@ -357,7 +384,9 @@ def AcmeClient {
 			.Ok(a) => a
 			.Err(e) => return .Err(e)
 		}
-		if authz.status == "valid" { return .Ok(.()) }
+		if authz.status == "valid" {
+			return .Ok(.())
+		}
 		if authz.status == "invalid" {
 			return .Err(AcmeError.New(.ChallengeFailed, "authorization already invalid for " + authz.identifier.value))
 		}
@@ -423,7 +452,7 @@ def AcmeClient {
 
 	/// Runs the full RFC 8555 issuance flow using a freshly generated Ed25519 certificate key.
 	pub fun RequestCertificate(var self, domains: List[String], hook: ChallengeHook) -> AcmeCertificate ! AcmeError {
-		let certKp = match crypto.Ed25519GenerateKey() {
+		let certKp = match Ed25519KeyPair.Generate() {
 			.Ok(k) => k
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate certificate Ed25519 key: " + e.ToString()))
 		}
@@ -450,7 +479,12 @@ def AcmeClient {
 	}
 
 	/// Runs the full RFC 8555 issuance flow with a caller-supplied DER-encoded PKCS#10 CSR.
-	pub fun RequestCertificateWithCsr(var self, domains: List[String], hook: ChallengeHook, csrDer: List[U8]) -> AcmeCertificate ! AcmeError {
+	pub fun RequestCertificateWithCsr(
+		var self,
+		domains: List[String],
+		hook: ChallengeHook,
+		csrDer: List[U8],
+	) -> AcmeCertificate ! AcmeError {
 		let acct = match self.EnsureAccount() {
 			.Ok(a) => a
 			.Err(e) => return .Err(e)
@@ -490,7 +524,14 @@ def AcmeClient {
 		if order.finalizeUrl.Len() == 0 {
 			return .Err(AcmeError.New(.Protocol, "ACME order missing finalize URL"))
 		}
-		let finResp = match self.SignedPost(dir.newNonce, order.finalizeUrl, BuildFinalizePayload(csrDer), false, acct.url, "application/json") {
+		let finResp = match self.SignedPost(
+			dir.newNonce,
+			order.finalizeUrl,
+			BuildFinalizePayload(csrDer),
+			false,
+			acct.url,
+			"application/json",
+		) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -525,7 +566,11 @@ def AcmeClient {
 			.Err(e) => return .Err(e)
 		}
 		let certPem = certResp.Text()
-		let nowSec = if self.opts.nowUnixSec > 0 { self.opts.nowUnixSec } else { time.SystemTime.Now().UnixSeconds() }
+		let nowSec = if self.opts.nowUnixSec > 0 {
+			self.opts.nowUnixSec
+		} else {
+			time.SystemTime.Now().UnixSeconds()
+		}
 		let leaf = match ParseAndValidateCertChain(certPem, domains, nowSec, self.opts.limits.maxResponseBytes) {
 			.Ok(s) => s
 			.Err(e) => return .Err(e)

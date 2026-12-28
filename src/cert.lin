@@ -1,7 +1,6 @@
 //! Sans-IO PKCS#10 CSR builder, X.509 certificate chain SAN validator, and deterministic renewal check.
 
 import asn1
-import crypto
 import std.strings
 import tls
 
@@ -23,7 +22,7 @@ pub fun BuildEd25519SpkiDer(pubKey32: List[U8]) -> List[U8] ! AcmeError {
 }
 
 /// Builds a strict PKCS#10 DER CSR for `domains` signed by an Ed25519 key pair via `asn1.BuildCsrDer`.
-pub fun BuildEd25519CsrDer(domains: List[String], kp: crypto.Ed25519KeyPair) -> List[U8] ! AcmeError {
+pub fun BuildEd25519CsrDer(domains: List[String], kp: Ed25519KeyPair) -> List[U8] ! AcmeError {
 	if domains.Len() == 0 {
 		return .Err(AcmeError.New(.Protocol, "CSR requires at least one domain"))
 	}
@@ -32,9 +31,7 @@ pub fun BuildEd25519CsrDer(domains: List[String], kp: crypto.Ed25519KeyPair) -> 
 		.Err(e) => return .Err(e)
 	}
 	match asn1.BuildCsrDer(domains[0], spki.AsSlice(), asn1.OID_ED25519, domains, (tbs: Slice[U8]) => {
-		let msg = List[U8].WithCapacity(tbs.Len())
-		msg.AppendSlice(tbs)
-		match crypto.Ed25519Sign(kp.seed, msg) {
+		match kp.Sign(tbs) {
 			.Ok(sig) => .Ok(sig)
 			.Err(e) => .Err(e.ToString())
 		}
@@ -49,14 +46,18 @@ pub fun CertMatchesIdentifier(summary: asn1.X509Summary, ident: AcmeIdentifier) 
 	if ident.kind == "ip" {
 		var i: I64 = 0
 		for i < summary.sanIps.Len() {
-			if summary.sanIps[i].ToAsciiLower() == ident.value { return true }
+			if summary.sanIps[i].ToAsciiLower() == ident.value {
+				return true
+			}
 			i += 1
 		}
 		return false
 	}
 	var i: I64 = 0
 	for i < summary.sanDns.Len() {
-		if tls.MatchDnsName(summary.sanDns[i], ident.value) { return true }
+		if tls.MatchDnsName(summary.sanDns[i], ident.value) {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -64,7 +65,12 @@ pub fun CertMatchesIdentifier(summary: asn1.X509Summary, ident: AcmeIdentifier) 
 
 /// Parses a PEM certificate chain via `asn1`, validates leaf SANs match every requested domain,
 /// and checks validity timestamps when `nowSec > 0`.
-pub fun ParseAndValidateCertChain(certChainPem: String, domains: List[String], nowSec: I64, maxBytes: I64) -> asn1.X509Summary ! AcmeError {
+pub fun ParseAndValidateCertChain(
+	certChainPem: String,
+	domains: List[String],
+	nowSec: I64,
+	maxBytes: I64,
+) -> asn1.X509Summary ! AcmeError {
 	if certChainPem.Len() > maxBytes {
 		return .Err(AcmeError.New(.LimitExceeded, "certificate chain exceeds maxResponseBytes"))
 	}
@@ -114,11 +120,21 @@ pub fun ParseAndValidateCertChain(certChainPem: String, domains: List[String], n
 /// or when elapsed lifetime fraction `>= renewRatio` (e.g., `0.6667` = renew after 2/3 lifetime).
 /// Invalid ratios (`<= 0.0` or NaN) default safely to `true`; ratios `>= 1.0` renew only at expiry.
 pub fun NeedsRenewalAt(notAfterSec: I64, notBeforeSec: I64, nowSec: I64, renewRatio: F64) -> Bool {
-	if notAfterSec <= notBeforeSec { return true }
-	if nowSec >= notAfterSec { return true }
-	if !(renewRatio > 0.0) { return true }
-	if renewRatio >= 1.0 { return nowSec >= notAfterSec }
-	if nowSec <= notBeforeSec { return false }
+	if notAfterSec <= notBeforeSec {
+		return true
+	}
+	if nowSec >= notAfterSec {
+		return true
+	}
+	if !(renewRatio > 0.0) {
+		return true
+	}
+	if renewRatio >= 1.0 {
+		return nowSec >= notAfterSec
+	}
+	if nowSec <= notBeforeSec {
+		return false
+	}
 	let lifetime = (notAfterSec - notBeforeSec) as F64
 	let elapsed = (nowSec - notBeforeSec) as F64
 	elapsed >= lifetime * renewRatio

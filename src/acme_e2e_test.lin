@@ -1,7 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
 import asn1
-import crypto
 import jwt
 import std.json
 import std.net
@@ -56,7 +55,7 @@ fun NewMockState(badNonces: I64) -> ^MockAcmeState {
 }
 
 fun IssueMockCertPem(caSeed: List[U8], domain: String, mismatchSan: Bool) -> String {
-	let kp = match crypto.Ed25519KeyPairFromSeed(caSeed) {
+	let kp = match Ed25519KeyPair.FromSeed(caSeed) {
 		.Ok(k) => k
 		.Err(e) => panic ("mock ca key: " + e.ToString())
 	}
@@ -64,17 +63,31 @@ fun IssueMockCertPem(caSeed: List[U8], domain: String, mismatchSan: Bool) -> Str
 		.Ok(s) => s
 		.Err(e) => panic ("mock spki: " + e.ToString())
 	}
-	let sanDomain = if mismatchSan { "wrong.invalid.example" } else { domain }
+	let sanDomain = if mismatchSan {
+		"wrong.invalid.example"
+	} else {
+		domain
+	}
 	let sans: List[String] = [sanDomain]
 	let serial: List[U8] = [0x01u8, 0x05u8, 0x09u8, 0x11u8]
-	let der = match asn1.BuildSelfSignedCertDer(sanDomain, "Lin Mock ACME CA", serial.AsSlice(), "250101000000Z", "300101000000Z", spki.AsSlice(), asn1.OID_ED25519, sans, false, asn1.KEY_USAGE_DIGITAL_SIGNATURE, (tbs: Slice[U8]) => {
-		let msg = List[U8].WithCapacity(tbs.Len())
-		msg.AppendSlice(tbs)
-		match crypto.Ed25519Sign(kp.seed, msg) {
-			.Ok(sig) => .Ok(sig)
-			.Err(e) => .Err(e.ToString())
-		}
-	}) {
+	let der = match asn1.BuildSelfSignedCertDer(
+		sanDomain,
+		"Lin Mock ACME CA",
+		serial.AsSlice(),
+		"250101000000Z",
+		"300101000000Z",
+		spki.AsSlice(),
+		asn1.OID_ED25519,
+		sans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+		(tbs: Slice[U8]) => {
+			match kp.Sign(tbs) {
+				.Ok(sig) => .Ok(sig)
+				.Err(e) => .Err(e.ToString())
+			}
+		},
+	) {
 		.Ok(d) => d
 		.Err(e) => panic ("mock cert: " + e.ToString())
 	}
@@ -118,7 +131,15 @@ fun ParseContentLength(headerBlock: String) -> I64 {
 	0
 }
 
-fun SendHttpResponse(var stream: tls.TlsStream, status: I64, reason: String, contentType: String, nonce: String, location: String, body: String) {
+fun SendHttpResponse(
+	var stream: tls.TlsStream,
+	status: I64,
+	reason: String,
+	contentType: String,
+	nonce: String,
+	location: String,
+	body: String,
+) {
 	let sb = StringBuilder.WithCapacity(body.Len() + 256)
 	sb.Append("HTTP/1.1 ")
 	sb.Append(status.ToString())
@@ -142,12 +163,14 @@ fun SendHttpResponse(var stream: tls.TlsStream, status: I64, reason: String, con
 }
 
 fun DecodeJwsPayloadStr(jwsBody: String) -> String {
-	match json.JsonValue.Parse(jwsBody) {
+	match json.Value.Parse(jwsBody) {
 		.Ok(v) => match v {
 			.Obj(obj) => match obj.Get("payload") {
 				.Some(pv) => match pv {
 					.Str(b64) => {
-						if b64.Len() == 0 { return "" }
+						if b64.Len() == 0 {
+							return ""
+						}
 						match jwt.Base64UrlDecode(b64) {
 							.Ok(s) => s
 							.Err(_) => ""
@@ -177,7 +200,9 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 	for hdrEnd < 0 && raw.Len() < 65536 {
 		match stream.Read(8192) {
 			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
+				if chunk.Len() == 0 {
+					break
+				}
 				raw.AppendSlice(chunk.AsSlice())
 				hdrEnd = FindHeaderEnd(raw)
 			}
@@ -194,7 +219,9 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 	for raw.Len() - (hdrEnd + 4) < cl {
 		match stream.Read(8192) {
 			.Ok(chunk) => {
-				if chunk.Len() == 0 { break }
+				if chunk.Len() == 0 {
+					break
+				}
 				raw.AppendSlice(chunk.AsSlice())
 			}
 			.Err(_) => break
@@ -227,7 +254,11 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		si += 1
 	}
 	let method = if sp1 > 0 { reqLine.Slice(0, sp1) } else { "" }
-	let path = if sp1 > 0 && sp2 > sp1 { reqLine.Slice(sp1 + 1, sp2) } else { "/" }
+	let path = if sp1 > 0 && sp2 > sp1 {
+		reqLine.Slice(sp1 + 1, sp2)
+	} else {
+		"/"
+	}
 
 	LockMock(state)
 	(*state).nonceSeq += 1
@@ -241,7 +272,7 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 
 	if cfg.oversizedBody && path == "/directory" {
 		let sb = StringBuilder.WithCapacity(1100000)
-		sb.Append("{\"pad\":\"")
+		sb.Append(#"{"pad":""#)
 		var pi: I64 = 0
 		for pi < 1060000 {
 			sb.Append("x")
@@ -253,7 +284,8 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		return
 	}
 	if path == "/directory" {
-		let body = "{\"newNonce\":\"" + cfg.baseUrl + "/new-nonce\",\"newAccount\":\"" + cfg.baseUrl + "/new-account\",\"newOrder\":\"" + cfg.baseUrl + "/new-order\"}"
+		let body = #"{"newNonce":""# + cfg.baseUrl + #"/new-nonce","newAccount":""# + cfg.baseUrl +
+			#"/new-account","newOrder":""# + cfg.baseUrl + "/new-order\"}"
 		SendHttpResponse(var stream, 200, "OK", "application/json", nonce, "", body)
 		stream.Close()
 		return
@@ -264,13 +296,13 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		return
 	}
 	if shouldBadNonce {
-		let body = "{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"stale nonce\",\"status\":400}"
+		let body = #"{"type":"urn:ietf:params:acme:error:badNonce","detail":"stale nonce","status":400}"#
 		SendHttpResponse(var stream, 400, "Bad Request", "application/problem+json", nonce, "", body)
 		stream.Close()
 		return
 	}
 	if path == "/new-account" {
-		let body = "{\"status\":\"valid\",\"orders\":\"" + cfg.baseUrl + "/orders/1\"}"
+		let body = #"{"status":"valid","orders":""# + cfg.baseUrl + "/orders/1\"}"
 		SendHttpResponse(var stream, 201, "Created", "application/json", nonce, cfg.baseUrl + "/acct/1", body)
 		stream.Close()
 		return
@@ -278,7 +310,7 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 	if path == "/new-order" {
 		let payload = DecodeJwsPayloadStr(reqBody)
 		var domain = "localhost.example"
-		match json.JsonValue.Parse(payload) {
+		match json.Value.Parse(payload) {
 			.Ok(v) => match v {
 				.Obj(obj) => match obj.Get("identifiers") {
 					.Some(iv) => match iv {
@@ -312,7 +344,9 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		(*state).lastOrderDomain = domain
 		UnlockMock(state)
 		let orderUrl = cfg.baseUrl + "/order/" + oid.ToString()
-		let body = "{\"status\":\"pending\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"" + domain + "\"}],\"authorizations\":[\"" + cfg.baseUrl + "/authz/" + oid.ToString() + "\"],\"finalize\":\"" + cfg.baseUrl + "/finalize/" + oid.ToString() + "\"}"
+		let body = #"{"status":"pending","identifiers":[{"type":"dns","value":""# + domain +
+			#""}],"authorizations":[""# + cfg.baseUrl + "/authz/" + oid.ToString() +
+			#""],"finalize":""# + cfg.baseUrl + "/finalize/" + oid.ToString() + "\"}"
 		SendHttpResponse(var stream, 201, "Created", "application/json", nonce, orderUrl, body)
 		stream.Close()
 		return
@@ -324,7 +358,11 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		let valid = (*state).authzValidated
 		UnlockMock(state)
 		let st = if valid { "valid" } else { "pending" }
-		let body = "{\"identifier\":{\"type\":\"dns\",\"value\":\"" + dom + "\"},\"status\":\"" + st + "\",\"challenges\":[{\"type\":\"http-01\",\"url\":\"" + cfg.baseUrl + "/chall/" + idStr + "/http\",\"status\":\"" + st + "\",\"token\":\"MockHttpToken_12345\"},{\"type\":\"dns-01\",\"url\":\"" + cfg.baseUrl + "/chall/" + idStr + "/dns\",\"status\":\"" + st + "\",\"token\":\"MockDnsToken_67890\"}]}"
+		let body = #"{"identifier":{"type":"dns","value":""# + dom + #""},"status":""# + st +
+			#"","challenges":[{"type":"http-01","url":""# + cfg.baseUrl + "/chall/" + idStr +
+			#"/http","status":""# + st +
+			#"","token":"MockHttpToken_12345"},{"type":"dns-01","url":""# + cfg.baseUrl +
+			"/chall/" + idStr + #"/dns","status":""# + st + #"","token":"MockDnsToken_67890"}]}"#
 		SendHttpResponse(var stream, 200, "OK", "application/json", nonce, "", body)
 		stream.Close()
 		return
@@ -333,7 +371,8 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		LockMock(state)
 		(*state).authzValidated = true
 		UnlockMock(state)
-		let body = "{\"type\":\"http-01\",\"url\":\"" + cfg.baseUrl + path + "\",\"status\":\"valid\",\"token\":\"MockHttpToken_12345\"}"
+		let body = #"{"type":"http-01","url":""# + cfg.baseUrl + path +
+			#"","status":"valid","token":"MockHttpToken_12345"}"#
 		SendHttpResponse(var stream, 200, "OK", "application/json", nonce, "", body)
 		stream.Close()
 		return
@@ -347,7 +386,9 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		LockMock(state)
 		(*state).lastCertPem = pem
 		UnlockMock(state)
-		let body = "{\"status\":\"valid\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"" + dom + "\"}],\"authorizations\":[],\"finalize\":\"" + cfg.baseUrl + "/finalize/" + idStr + "\",\"certificate\":\"" + cfg.baseUrl + "/cert/" + idStr + "\"}"
+		let body = #"{"status":"valid","identifiers":[{"type":"dns","value":""# + dom +
+			#""}],"authorizations":[],"finalize":""# + cfg.baseUrl + "/finalize/" + idStr +
+			#"","certificate":""# + cfg.baseUrl + "/cert/" + idStr + "\"}"
 		SendHttpResponse(var stream, 200, "OK", "application/json", nonce, "", body)
 		stream.Close()
 		return
@@ -357,7 +398,9 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 		LockMock(state)
 		let dom = (*state).lastOrderDomain
 		UnlockMock(state)
-		let body = "{\"status\":\"valid\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"" + dom + "\"}],\"authorizations\":[],\"finalize\":\"" + cfg.baseUrl + "/finalize/" + idStr + "\",\"certificate\":\"" + cfg.baseUrl + "/cert/" + idStr + "\"}"
+		let body = #"{"status":"valid","identifiers":[{"type":"dns","value":""# + dom +
+			#""}],"authorizations":[],"finalize":""# + cfg.baseUrl + "/finalize/" + idStr +
+			#"","certificate":""# + cfg.baseUrl + "/cert/" + idStr + "\"}"
 		SendHttpResponse(var stream, 200, "OK", "application/json", nonce, "", body)
 		stream.Close()
 		return
@@ -374,8 +417,13 @@ fun HandleMockConnection(tcp: net.TcpStream, cfg: MockAcmeConfig, state: ^MockAc
 	stream.Close()
 }
 
-fun StartMockAcmeServer(badNonces: I64, oversized: Bool, mismatchSan: Bool, maxRequests: I64) -> struct(MockAcmeConfig, ^MockAcmeState, net.TcpListener) {
-	let kp = match crypto.Ed25519GenerateKey() {
+fun StartMockAcmeServer(
+	badNonces: I64,
+	oversized: Bool,
+	mismatchSan: Bool,
+	maxRequests: I64,
+) -> struct(MockAcmeConfig, ^MockAcmeState, net.TcpListener) {
+	let kp = match Ed25519KeyPair.Generate() {
 		.Ok(k) => k
 		.Err(e) => panic ("mock server key: " + e.ToString())
 	}
@@ -384,14 +432,24 @@ fun StartMockAcmeServer(badNonces: I64, oversized: Bool, mismatchSan: Bool, maxR
 		.Err(e) => panic ("mock server spki: " + e.ToString())
 	}
 	let srvSerial: List[U8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
-	let certDer = match asn1.BuildSelfSignedCertDer("127.0.0.1", "127.0.0.1", srvSerial.AsSlice(), "20200101000000Z", "20491231235959Z", srvSpki.AsSlice(), asn1.OID_ED25519, ["localhost", "127.0.0.1"], true, asn1.KEY_USAGE_DIGITAL_SIGNATURE | asn1.KEY_USAGE_KEY_CERT_SIGN, (tbs: Slice[U8]) => {
-		let msg = List[U8].WithCapacity(tbs.Len())
-		msg.AppendSlice(tbs)
-		match crypto.Ed25519Sign(kp.seed, msg) {
-			.Ok(sig) => .Ok(sig)
-			.Err(e) => .Err(e.ToString())
-		}
-	}) {
+	let certDer = match asn1.BuildSelfSignedCertDer(
+		"127.0.0.1",
+		"127.0.0.1",
+		srvSerial.AsSlice(),
+		"20200101000000Z",
+		"20491231235959Z",
+		srvSpki.AsSlice(),
+		asn1.OID_ED25519,
+		["localhost", "127.0.0.1"],
+		true,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE | asn1.KEY_USAGE_KEY_CERT_SIGN,
+		(tbs: Slice[U8]) => {
+			match kp.Sign(tbs) {
+				.Ok(sig) => .Ok(sig)
+				.Err(e) => .Err(e.ToString())
+			}
+		},
+	) {
 		.Ok(d) => d
 		.Err(e) => panic ("mock server cert: " + e.ToString())
 	}
@@ -584,8 +642,14 @@ fun TestE2ELoopbackHttp01AndP8LockFreeCallback(t: ^testing.Test) {
 	t.Equal(*seenValue, ComputeKeyAuthorization("MockHttpToken_12345", client.Thumbprint()))
 	t.Equal((*state).presentCalls, 1)
 	t.Equal((*state).cleanupCalls, 1)
-	t.Assert(!NeedsRenewalAt(cert.notAfterSec, cert.notBeforeSec, 1770000000, 0.6667), "fresh cert should not need renewal")
-	t.Assert(NeedsRenewalAt(cert.notAfterSec, cert.notBeforeSec, cert.notAfterSec + 1, 0.6667), "expired cert must need renewal")
+	t.Assert(
+		!NeedsRenewalAt(cert.notAfterSec, cert.notBeforeSec, 1770000000, 0.6667),
+		"fresh cert should not need renewal",
+	)
+	t.Assert(
+		NeedsRenewalAt(cert.notAfterSec, cert.notBeforeSec, cert.notAfterSec + 1, 0.6667),
+		"expired cert must need renewal",
+	)
 }
 
 @Test
@@ -655,7 +719,11 @@ fun TestE2EBadNonceRetryAndCap(t: ^testing.Test) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
 	}
-	var c1 = match AcmeClient.New(cfg1.baseUrl + "/directory", acct1, AcmeClientOptions{ customRootCasPem: cfg1.caPem; pollIntervalMs: 50 }) {
+	var c1 = match AcmeClient.New(
+		cfg1.baseUrl + "/directory",
+		acct1,
+		AcmeClientOptions{ customRootCasPem: cfg1.caPem; pollIntervalMs: 50 },
+	) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}
@@ -682,7 +750,11 @@ fun TestE2EBadNonceRetryAndCap(t: ^testing.Test) {
 		.Ok(a) => a
 		.Err(e) => panic e.ToString()
 	}
-	var c2 = match AcmeClient.New(cfg2.baseUrl + "/directory", acct2, AcmeClientOptions{ customRootCasPem: cfg2.caPem; pollIntervalMs: 50 }) {
+	var c2 = match AcmeClient.New(
+		cfg2.baseUrl + "/directory",
+		acct2,
+		AcmeClientOptions{ customRootCasPem: cfg2.caPem; pollIntervalMs: 50 },
+	) {
 		.Ok(c) => c
 		.Err(e) => panic e.ToString()
 	}

@@ -99,7 +99,11 @@ def AcmeError {
 
 	/// Creates a new `AcmeError` from an RFC 7807 ACME problem document.
 	pub fun NewProblem(kind: AcmeErrorKind, status: I64, problemType: String, detail: String) -> AcmeError {
-		let msg = if detail.Len() > 0 { detail } else { problemType }
+		let msg = if detail.Len() > 0 {
+			detail
+		} else {
+			problemType
+		}
 		AcmeError{
 			kind: kind
 			message: msg
@@ -117,7 +121,11 @@ def AcmeError {
 def AcmeError: ToString {
 	/// Formats this error as `kind: message` (including HTTP status when non-zero).
 	pub fun ToString(self) -> String {
-		let base = if self.status > 0 { self.kind.ToString() + " (" + self.status.ToString() + "): " + self.message } else { self.kind.ToString() + ": " + self.message }
+		let base = if self.status > 0 {
+			self.kind.ToString() + " (" + self.status.ToString() + "): " + self.message
+		} else {
+			self.kind.ToString() + ": " + self.message
+		}
 		if self.problemType.Len() > 0 {
 			base + " [" + self.problemType + "]"
 		} else {
