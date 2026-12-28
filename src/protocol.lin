@@ -1,6 +1,6 @@
 //! Sans-IO RFC 8555 ACME v2 URL checks and JSON codecs.
 
-import jwt
+import std.encoding
 import std.json
 import std.strings
 
@@ -100,18 +100,27 @@ pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeErro
 
 /// Validates a DNS domain name or IP literal before sending it in an ACME order.
 pub fun ValidateDomain(domain: String) -> AcmeIdentifier ! AcmeError {
-	if domain.Len() == 0 || domain.Len() > 253 {
+	let n = domain.Len()
+	if n == 0 || n > 253 {
 		return .Err(AcmeError.New(.Protocol, "invalid domain length"))
 	}
+	var hasUpper = false
 	var i: I64 = 0
-	for i < domain.Len() {
+	for i < n {
 		let b = domain.ByteAt(i)
 		if b <= 0x20u8 || b == 0x7Fu8 || b == b'/' || b == b'\\' || b == b'@' || b == b'?' || b == b'#' {
 			return .Err(AcmeError.New(.Protocol, "invalid character in domain: " + domain))
 		}
+		if b >= b'A' && b <= b'Z' {
+			hasUpper = true
+		}
 		i += 1
 	}
-	let lower = domain.ToAsciiLower()
+	let lower = if hasUpper {
+		domain.ToAsciiLower()
+	} else {
+		domain
+	}
 	if IsIpv4Literal(lower) || IsIpv6Literal(lower) {
 		return .Ok(AcmeIdentifier{ kind: "ip"; value: lower })
 	}
@@ -494,22 +503,31 @@ pub fun SelectChallenge(authz: AcmeAuthorization, preferredType: AcmeChallengeTy
 
 /// Builds the JSON payload for `newAccount`.
 pub fun BuildNewAccountPayload(contact: List[String], termsOfServiceAgreed: Bool, onlyReturnExisting: Bool) -> String {
-	let obj: Map[String, json.Value] = [:]
 	if onlyReturnExisting {
-		obj.Set("onlyReturnExisting", json.Value.Bool(true))
-	} else {
-		obj.Set("termsOfServiceAgreed", json.Value.Bool(termsOfServiceAgreed))
-		if contact.Len() > 0 {
-			let items: List[json.Value] = []
-			var i: I64 = 0
-			for i < contact.Len() {
-				items.Push(json.Value.Str(contact[i]))
-				i += 1
-			}
-			obj.Set("contact", json.Value.Arr(items))
-		}
+		return #"{"onlyReturnExisting":true}"#
 	}
-	json.Value.Obj(obj).StringifyWith(json.StringifyConfig{ sortKeys: true })
+	let sb = StringBuilder.WithCapacity(64 + contact.Len() * 32)
+	sb.AppendByte(b'{')
+	if contact.Len() > 0 {
+		sb.Append(#""contact":["#)
+		var i: I64 = 0
+		for i < contact.Len() {
+			if i > 0 {
+				sb.AppendByte(b',')
+			}
+			AppendJsonStrFast(sb, contact[i])
+			i += 1
+		}
+		sb.Append(#"],"termsOfServiceAgreed":"#)
+	} else {
+		sb.Append(#""termsOfServiceAgreed":"#)
+	}
+	sb.Append(if termsOfServiceAgreed {
+		"true}"
+	} else {
+		"false}"
+	})
+	sb.Build()
 }
 
 /// Builds the JSON payload for `newOrder` after validating every requested domain/IP.
@@ -517,25 +535,34 @@ pub fun BuildNewOrderPayload(domains: List[String]) -> String ! AcmeError {
 	if domains.Len() == 0 {
 		return .Err(AcmeError.New(.Protocol, "ACME order requires at least one domain"))
 	}
-	let idents: List[json.Value] = []
+	let sb = StringBuilder.WithCapacity(24 + domains.Len() * 48)
+	sb.Append(#"{"identifiers":["#)
 	var i: I64 = 0
 	for i < domains.Len() {
 		let ident = match ValidateDomain(domains[i]) {
 			.Ok(id) => id
 			.Err(e) => return .Err(e)
 		}
-		let im: Map[String, json.Value] = [:]
-		im.Set("type", json.Value.Str(ident.kind))
-		im.Set("value", json.Value.Str(ident.value))
-		idents.Push(json.Value.Obj(im))
+		if i > 0 {
+			sb.AppendByte(b',')
+		}
+		sb.Append(#"{"type":""#)
+		sb.Append(ident.kind)
+		sb.Append(#"","value":"#)
+		AppendJsonStrFast(sb, ident.value)
+		sb.AppendByte(b'}')
 		i += 1
 	}
-	let obj: Map[String, json.Value] = [:]
-	obj.Set("identifiers", json.Value.Arr(idents))
-	.Ok(json.Value.Obj(obj).StringifyWith(json.StringifyConfig{ sortKeys: true }))
+	sb.Append("]}")
+	.Ok(sb.Build())
 }
 
 /// Builds the JSON payload for order finalization (`{"csr":"<base64url(der)>"}`).
 pub fun BuildFinalizePayload(csrDer: List[U8]) -> String {
-	#"{"csr":""# + jwt.Base64UrlEncodeBytes(csrDer) + "\"}"
+	let b64 = encoding.Base64UrlEncode(csrDer.AsSlice())
+	let sb = StringBuilder.WithCapacity(10 + b64.Len())
+	sb.Append(#"{"csr":""#)
+	sb.Append(b64)
+	sb.Append("\"}")
+	sb.Build()
 }

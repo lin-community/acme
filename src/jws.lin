@@ -1,15 +1,31 @@
 //! RFC 8555 §6.2 JWS flattened JSON serialization, RFC 7638 JWK thumbprint,
 //! key authorization, and DNS-01 TXT value derivation.
 
-import jwt
 import std.crypto
+import std.encoding
 import std.hash
 import std.json
 
-fun ListFromSlice(data: Slice[U8]) -> List[U8] {
-	let out = List[U8].WithCapacity(data.Len())
-	out.AppendSlice(data)
-	out
+fun AppendJsonStrFast(sb: StringBuilder, s: String) {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	var needsEscape = false
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b < 0x20u8 || b == b'"' || b == b'\\' {
+			needsEscape = true
+			break
+		}
+		i += 1
+	}
+	if !needsEscape {
+		sb.AppendByte(b'"')
+		sb.Append(s)
+		sb.AppendByte(b'"')
+		return
+	}
+	sb.Append(json.Value.Str(s).Stringify())
 }
 
 /// Returns the canonical RFC 7638 public JWK JSON string (keys in lexicographical order, no whitespace).
@@ -19,16 +35,26 @@ pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> String ! AcmeError
 			if accountKey.ed25519Public.Len() != 32 {
 				return .Err(AcmeError.New(.Protocol, "EdDSA public key must be 32 bytes"))
 			}
-			let x = jwt.Base64UrlEncodeBytes(accountKey.ed25519Public)
-			.Ok(#"{"crv":"Ed25519","kty":"OKP","x":""# + x + "\"}")
+			let x = encoding.Base64UrlEncode(accountKey.ed25519Public.AsSlice())
+			let sb = StringBuilder.WithCapacity(35 + x.Len())
+			sb.Append(#"{"crv":"Ed25519","kty":"OKP","x":""#)
+			sb.Append(x)
+			sb.Append("\"}")
+			.Ok(sb.Build())
 		}
 		.ES256 => {
 			if accountKey.p256X.Len() != 32 || accountKey.p256Y.Len() != 32 {
 				return .Err(AcmeError.New(.Protocol, "ES256 public key coordinates must be 32 bytes each"))
 			}
-			let x = jwt.Base64UrlEncodeBytes(accountKey.p256X)
-			let y = jwt.Base64UrlEncodeBytes(accountKey.p256Y)
-			.Ok(#"{"crv":"P-256","kty":"EC","x":""# + x + #"","y":""# + y + "\"}")
+			let x = encoding.Base64UrlEncode(accountKey.p256X.AsSlice())
+			let y = encoding.Base64UrlEncode(accountKey.p256Y.AsSlice())
+			let sb = StringBuilder.WithCapacity(40 + x.Len() + y.Len())
+			sb.Append(#"{"crv":"P-256","kty":"EC","x":""#)
+			sb.Append(x)
+			sb.Append(#"","y":""#)
+			sb.Append(y)
+			sb.Append("\"}")
+			.Ok(sb.Build())
 		}
 	}
 }
@@ -40,20 +66,22 @@ pub fun ComputeJwkThumbprint(accountKey: AcmeAccountKey) -> String ! AcmeError {
 		.Err(e) => return .Err(e)
 	}
 	let digest = hash.Sha256(jwk.Bytes())
-	let digestList = ListFromSlice(digest.AsSlice())
-	.Ok(jwt.Base64UrlEncodeBytes(digestList))
+	.Ok(encoding.Base64UrlEncode(digest.AsSlice()))
 }
 
 /// Computes the RFC 8555 §8.1 key authorization string: `token || "." || base64url(Thumbprint(accountKey))`.
 pub fun ComputeKeyAuthorization(token: String, jwkThumbprint: String) -> String {
-	token + "." + jwkThumbprint
+	let sb = StringBuilder.WithCapacity(token.Len() + 1 + jwkThumbprint.Len())
+	sb.Append(token)
+	sb.AppendByte(b'.')
+	sb.Append(jwkThumbprint)
+	sb.Build()
 }
 
 /// Computes the RFC 8555 §8.4 `DNS-01` TXT record value: `base64url(SHA-256(keyAuth))`.
 pub fun ComputeDns01Txt(keyAuth: String) -> String {
 	let digest = hash.Sha256(keyAuth.Bytes())
-	let digestList = ListFromSlice(digest.AsSlice())
-	jwt.Base64UrlEncodeBytes(digestList)
+	encoding.Base64UrlEncode(digest.AsSlice())
 }
 
 fun BuildJwsProtectedHeaderJson(
@@ -76,7 +104,8 @@ fun BuildJwsProtectedHeaderJson(
 	if !useJwk && kid.Len() == 0 {
 		return .Err(AcmeError.New(.Protocol, "RFC 8555 requires 'kid' when 'jwk' is omitted"))
 	}
-	let sb = StringBuilder.WithCapacity(256)
+	let extra = if useJwk { jwkJson.Len() } else { kid.Len() + 2 }
+	let sb = StringBuilder.WithCapacity(48 + extra + nonce.Len() + url.Len())
 	sb.Append(#"{"alg":""#)
 	sb.Append(alg.ToString())
 	if useJwk {
@@ -85,41 +114,67 @@ fun BuildJwsProtectedHeaderJson(
 		sb.Append(#","nonce":"#)
 	} else {
 		sb.Append(#"","kid":"#)
-		sb.Append(json.Value.Str(kid).Stringify())
+		AppendJsonStrFast(sb, kid)
 		sb.Append(#","nonce":"#)
 	}
-	sb.Append(json.Value.Str(nonce).Stringify())
+	AppendJsonStrFast(sb, nonce)
 	sb.Append(#","url":"#)
-	sb.Append(json.Value.Str(url).Stringify())
-	sb.Append("}")
+	AppendJsonStrFast(sb, url)
+	sb.AppendByte(b'}')
 	.Ok(sb.Build())
 }
 
-fun SignJwsInput(accountKey: AcmeAccountKey, signingInput: String) -> List[U8] ! AcmeError {
+fun SignJwsInputBase64Url(accountKey: AcmeAccountKey, signingInput: Slice[U8]) -> String ! AcmeError {
 	match accountKey.alg {
 		.EdDSA => {
 			if accountKey.ed25519Seed.Len() != 32 {
 				return .Err(AcmeError.New(.Protocol, "EdDSA JWS signing failed: Ed25519 seed must be 32 bytes"))
 			}
 			let seedArr = SliceToArray32(accountKey.ed25519Seed.AsSlice())
-			let sigArr = crypto.Ed25519Sign(seedArr, signingInput.Bytes())
+			let sigArr = crypto.Ed25519Sign(seedArr, signingInput)
 			crypto.Zeroize(seedArr.AsSlice())
-			let sig = List[U8].WithCapacity(64)
-			sig.AppendSlice(sigArr.AsSlice())
-			.Ok(sig)
+			.Ok(encoding.Base64UrlEncode(sigArr.AsSlice()))
 		}
 		.ES256 => {
-			match accountKey.signFn(signingInput.Bytes()) {
+			match accountKey.signFn(signingInput) {
 				.Ok(sig) => {
 					if sig.Len() != 64 {
 						return .Err(AcmeError.New(.Protocol, "ES256 JWS signature must be 64-byte IEEE P1363 (r||s)"))
 					}
-					.Ok(sig)
+					.Ok(encoding.Base64UrlEncode(sig.AsSlice()))
 				}
 				.Err(e) => .Err(AcmeError.New(.Protocol, "ES256 JWS signing failed: " + e))
 			}
 		}
 	}
+}
+
+fun AssembleAcmeJws(accountKey: AcmeAccountKey, protectedJson: String, payloadJson: String) -> String ! AcmeError {
+	let protectedB64 = encoding.Base64UrlEncode(protectedJson.Bytes())
+	let payloadB64 = if payloadJson.Len() == 0 {
+		""
+	} else {
+		encoding.Base64UrlEncode(payloadJson.Bytes())
+	}
+	let signingBuf = List[U8].WithCapacity(protectedB64.Len() + 1 + payloadB64.Len())
+	signingBuf.AppendSlice(protectedB64.Bytes())
+	signingBuf.Push(b'.')
+	if payloadB64.Len() > 0 {
+		signingBuf.AppendSlice(payloadB64.Bytes())
+	}
+	let sigB64 = match SignJwsInputBase64Url(accountKey, signingBuf.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e)
+	}
+	let out = StringBuilder.WithCapacity(46 + protectedB64.Len() + payloadB64.Len() + sigB64.Len())
+	out.Append(#"{"protected":""#)
+	out.Append(protectedB64)
+	out.Append(#"","payload":""#)
+	out.Append(payloadB64)
+	out.Append(#"","signature":""#)
+	out.Append(sigB64)
+	out.Append("\"}")
+	.Ok(out.Build())
 }
 
 /// Builds an RFC 8555 §6.2 Flattened JWS JSON payload using embedded `jwk` (for `newAccount` / `revokeCert`).
@@ -139,19 +194,7 @@ pub fun BuildAcmeJwsWithJwk(
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
-	let protectedB64 = jwt.Base64UrlEncode(protectedJson)
-	let payloadB64 = if payloadJson.Len() == 0 {
-		""
-	} else {
-		jwt.Base64UrlEncode(payloadJson)
-	}
-	let signingInput = protectedB64 + "." + payloadB64
-	let sig = match SignJwsInput(accountKey, signingInput) {
-		.Ok(s) => s
-		.Err(e) => return .Err(e)
-	}
-	let sigB64 = jwt.Base64UrlEncodeBytes(sig)
-	.Ok(#"{"protected":""# + protectedB64 + #"","payload":""# + payloadB64 + #"","signature":""# + sigB64 + "\"}")
+	AssembleAcmeJws(accountKey, protectedJson, payloadJson)
 }
 
 /// Builds an RFC 8555 §6.2 Flattened JWS JSON payload using account URL `kid` (strictly omitting `jwk`).
@@ -168,19 +211,7 @@ pub fun BuildAcmeJwsWithKid(
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
-	let protectedB64 = jwt.Base64UrlEncode(protectedJson)
-	let payloadB64 = if payloadJson.Len() == 0 {
-		""
-	} else {
-		jwt.Base64UrlEncode(payloadJson)
-	}
-	let signingInput = protectedB64 + "." + payloadB64
-	let sig = match SignJwsInput(accountKey, signingInput) {
-		.Ok(s) => s
-		.Err(e) => return .Err(e)
-	}
-	let sigB64 = jwt.Base64UrlEncodeBytes(sig)
-	.Ok(#"{"protected":""# + protectedB64 + #"","payload":""# + payloadB64 + #"","signature":""# + sigB64 + "\"}")
+	AssembleAcmeJws(accountKey, protectedJson, payloadJson)
 }
 
 /// Builds an RFC 8555 JWS switching strictly between `jwk` (when `kid == ""`) and `kid` (when non-empty).
