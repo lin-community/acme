@@ -6,26 +6,22 @@ import std.encoding
 import std.hash
 import std.json
 
+@Inline
 fun AppendJsonStrFast(sb: StringBuilder, s: String) {
 	let raw = s.Bytes()
 	let n = raw.Len()
-	var needsEscape = false
 	var i: I64 = 0
 	for i < n {
 		let b = raw[i]
 		if b < 0x20u8 || b == b'"' || b == b'\\' {
-			needsEscape = true
-			break
+			sb.Append(json.Value.Str(s).Stringify())
+			return
 		}
 		i += 1
 	}
-	if !needsEscape {
-		sb.AppendByte(b'"')
-		sb.Append(s)
-		sb.AppendByte(b'"')
-		return
-	}
-	sb.Append(json.Value.Str(s).Stringify())
+	sb.AppendByte(b'"')
+	sb.Append(s)
+	sb.AppendByte(b'"')
 }
 
 /// Returns the canonical RFC 7638 public JWK JSON string (keys in lexicographical order, no whitespace).
@@ -59,6 +55,24 @@ pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> String ! AcmeError
 	}
 }
 
+@NoGC
+fun IsValidReplayNonceSlice(bytes: Slice[U8]) -> Bool {
+	let n = bytes.Len()
+	if n == 0 || n > 1024 {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if !((b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+				b == b'-' || b == b'_') {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Validates an RFC 8555 §6.5.1 `Replay-Nonce` header value:
 /// must be non-empty, bounded (`<= 1024`), and strictly base64url characters (`[A-Za-z0-9_-]`),
 /// rejecting CRLF, whitespace, padding `=`, and control bytes.
@@ -67,15 +81,8 @@ pub fun ValidateReplayNonce(nonce: String) -> Unit ! AcmeError {
 	if n == 0 || n > 1024 {
 		return .Err(AcmeError.New(.BadNonce, "Replay-Nonce length must be 1..=1024"))
 	}
-	var i: I64 = 0
-	for i < n {
-		let b = nonce.ByteAt(i)
-		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
-			b == b'-' || b == b'_'
-		if !ok {
-			return .Err(AcmeError.New(.BadNonce, "Replay-Nonce contains non-base64url or control character"))
-		}
-		i += 1
+	if !IsValidReplayNonceSlice(nonce.Bytes()) {
+		return .Err(AcmeError.New(.BadNonce, "Replay-Nonce contains non-base64url or control character"))
 	}
 	.Ok(.())
 }
@@ -147,9 +154,10 @@ fun BuildJwsProtectedHeaderJson(
 		return .Err(AcmeError.New(.Protocol, "RFC 8555 requires 'kid' when 'jwk' is omitted"))
 	}
 	if !useJwk {
+		let kidBytes = kid.Bytes()
 		var ki: I64 = 0
-		for ki < kid.Len() {
-			let b = kid.ByteAt(ki)
+		for ki < kidBytes.Len() {
+			let b = kidBytes[ki]
 			if b <= 0x20u8 || b == 0x7Fu8 {
 				return .Err(AcmeError.New(.Protocol, "JWS protected header 'kid' contains control or whitespace character"))
 			}
@@ -163,17 +171,27 @@ fun BuildJwsProtectedHeaderJson(
 	if useJwk {
 		sb.Append(#"","jwk":"#)
 		sb.Append(jwkJson)
-		sb.Append(#","nonce":"#)
+		sb.Append(#","nonce":""#)
 	} else {
 		sb.Append(#"","kid":"#)
 		AppendJsonStrFast(sb, kid)
-		sb.Append(#","nonce":"#)
+		sb.Append(#","nonce":""#)
 	}
-	AppendJsonStrFast(sb, nonce)
-	sb.Append(#","url":"#)
+	sb.Append(nonce)
+	sb.Append(#"","url":"#)
 	AppendJsonStrFast(sb, url)
 	sb.AppendByte(b'}')
 	.Ok(sb.Build())
+}
+
+@NoGC
+fun CopyBytesToStack512(var dst: Array[U8, 512], dstOff: I64, src: Slice[U8]) {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[dstOff + i] = src[i]
+		i += 1
+	}
 }
 
 fun SignJwsInputBase64Url(accountKey: AcmeAccountKey, signingInput: Slice[U8]) -> String ! AcmeError {
@@ -208,17 +226,33 @@ fun AssembleAcmeJws(accountKey: AcmeAccountKey, protectedJson: String, payloadJs
 	} else {
 		encoding.Base64UrlEncode(payloadJson.Bytes())
 	}
-	let signingBuf = List[U8].WithCapacity(protectedB64.Len() + 1 + payloadB64.Len())
-	signingBuf.AppendSlice(protectedB64.Bytes())
-	signingBuf.Push(b'.')
-	if payloadB64.Len() > 0 {
-		signingBuf.AppendSlice(payloadB64.Bytes())
+	let pLen = protectedB64.Len()
+	let payLen = payloadB64.Len()
+	let totalSignLen = pLen + 1 + payLen
+	let sigB64 = if totalSignLen <= 512 {
+		var stackBuf = Array[U8, 512].Zero()
+		CopyBytesToStack512(var stackBuf, 0, protectedB64.Bytes())
+		stackBuf[pLen] = b'.'
+		if payLen > 0 {
+			CopyBytesToStack512(var stackBuf, pLen + 1, payloadB64.Bytes())
+		}
+		match SignJwsInputBase64Url(accountKey, stackBuf.AsSlice()[0..totalSignLen]) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e)
+		}
+	} else {
+		let signingBuf = List[U8].WithCapacity(totalSignLen)
+		signingBuf.AppendSlice(protectedB64.Bytes())
+		signingBuf.Push(b'.')
+		if payLen > 0 {
+			signingBuf.AppendSlice(payloadB64.Bytes())
+		}
+		match SignJwsInputBase64Url(accountKey, signingBuf.AsSlice()) {
+			.Ok(s) => s
+			.Err(e) => return .Err(e)
+		}
 	}
-	let sigB64 = match SignJwsInputBase64Url(accountKey, signingBuf.AsSlice()) {
-		.Ok(s) => s
-		.Err(e) => return .Err(e)
-	}
-	let out = StringBuilder.WithCapacity(46 + protectedB64.Len() + payloadB64.Len() + sigB64.Len())
+	let out = StringBuilder.WithCapacity(46 + pLen + payLen + sigB64.Len())
 	out.Append(#"{"protected":""#)
 	out.Append(protectedB64)
 	out.Append(#"","payload":""#)

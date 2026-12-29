@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-"lin-community/acme" = "0.3.0"
+"lin-community/acme" = "0.3.2"
 ```
 
 ## 快速开始
@@ -88,14 +88,14 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 
 ## 性能基准（Performance Baselines）
 
-在 `Lin 0.20.2`（`aarch64-macos`）下执行 `lin bench . --samples 5 --time 200ms` 实测结果：
+以下为 Apple Silicon（`aarch64-macos`、`Lin 0.22.0-rc.1`、`--opt speed`、零 `unsafe`）下执行 `lin bench . --samples 5 --time 200ms` 的前后对比：
 
-| 基准用例 | 中位数 (Median) | +/- | 均值 (Mean) | B/op | allocs/op | 说明 |
+| 基准用例 | v0.3.1 基线 | v0.3.2 优化后 | 加速比 | B/op | allocs/op | 说明 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `BenchBuildAcmeJws` | 8.6 ms | 23.3% | 9.4 ms | 2.6 KB | 23 | 主要耗时位于纯 Lin Ed25519 签名（`crypto@0.1.8`） |
-| `BenchComputeDns01Txt` | 38.4 us | 22.3% | 43.1 us | 221 B | 5 | `std.hash.Sha256` + 无填充 Base64URL |
-| `BenchBuildCsrDer` | 8.1 ms | 16.2% | 9.0 ms | 6.6 KB | 108 | 主要耗时位于 `asn1.BuildCsrDer` 回调中的 Ed25519 签名 |
-| `BenchParseCertChain` | 541.8 us | 42.6% | 659.4 us | 28.6 KB | 315 | 双证书 PEM 解码 + 严格 DER X.509 v3 与 SAN 校验 |
+| `BenchParseCertChain` | 72.7 us | **25.0 us** | **2.91×** | 11.1 KB | 70 | 双证书 PEM 解码 + 严格 DER X.509 v3 与 SAN 校验（`asn1 0.1.5`，`212 -> 70a`） |
+| `BenchBuildCsrDer` | 263.8 us | **198.6 us** | **1.33×** | 527 B | 5 | 栈上 44B SPKI + `asn1 0.1.5` CSR + Ed25519 签名（`89 -> 5a`） |
+| `BenchBuildAcmeJws` | 233.9 us | **200.1 us** | **1.17×** | 840 B | 4 | 栈上 512B 签名缓冲 + 直接 JWS 组装 + Ed25519 签名（`8 -> 4a`） |
+| `BenchComputeDns01Txt` | 326.6 ns | **281.9 ns** | **1.16×** | 48 B | 1 | `std.hash.Sha256` + 无填充 Base64URL |
 
 ## 已知限制（Known Limitations）
 

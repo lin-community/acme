@@ -5,7 +5,6 @@
 
 @file:When(BuildTarget.HAS_NET)
 
-import asn1
 import grove.err
 import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
 import std.time
@@ -577,23 +576,19 @@ def AcmeClient {
 		} else {
 			time.SystemTime.Now().UnixSeconds()
 		}
-		let leaf = match ParseAndValidateCertChain(certPem, domains, nowSec, self.opts.limits.maxResponseBytes) {
-			.Ok(s) => s
+		let validated = match ParseAndValidateCertChainInternal(certPem, domains, nowSec, self.opts.limits.maxResponseBytes) {
+			.Ok(v) => v
 			.Err(e) => return .Err(e)
-		}
-		let chain = match asn1.ParseCertificateChainPem(certPem) {
-			.Ok(c) => c
-			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to parse leaf DER: " + e.ToString()))
 		}
 		.Ok(AcmeCertificate{
 			orderUrl: orderUrl
 			certificateUrl: order.certificateUrl
 			certChainPem: certPem
-			leafDer: chain[0]
-			notBeforeSec: leaf.notBeforeSec
-			notAfterSec: leaf.notAfterSec
-			sanDns: leaf.sanDns
-			sanIps: leaf.sanIps
+			leafDer: validated.leafDer
+			notBeforeSec: validated.leaf.notBeforeSec
+			notAfterSec: validated.leaf.notAfterSec
+			sanDns: validated.leaf.sanDns
+			sanIps: validated.leaf.sanIps
 		})
 	}
 }

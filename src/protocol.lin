@@ -5,34 +5,49 @@ import std.json
 import std.strings
 
 /// Checks whether `host` (without port, IPv6 unbracketed) is a loopback address.
+@NoGC
 pub fun IsLoopbackHost(host: String) -> Bool {
-	let lower = host.ToAsciiLower()
-	lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+	let b = host.Bytes()
+	let n = b.Len()
+	if n == 3 {
+		return b[0] == b':' && b[1] == b':' && b[2] == b'1'
+	}
+	if n == 9 {
+		if b[0] == b'1' {
+			return b[1] == b'2' && b[2] == b'7' && b[3] == b'.' && b[4] == b'0' && b[5] == b'.' &&
+				b[6] == b'0' && b[7] == b'.' && b[8] == b'1'
+		}
+		return (b[0] | 0x20u8) == b'l' && (b[1] | 0x20u8) == b'o' && (b[2] | 0x20u8) == b'c' &&
+			(b[3] | 0x20u8) == b'a' && (b[4] | 0x20u8) == b'l' && (b[5] | 0x20u8) == b'h' &&
+			(b[6] | 0x20u8) == b'o' && (b[7] | 0x20u8) == b's' && (b[8] | 0x20u8) == b't'
+	}
+	false
 }
 
 fun ExtractUrlHost(rest: String) -> String ! AcmeError {
-	var authEnd = rest.Len()
+	let bytes = rest.Bytes()
+	let n = bytes.Len()
+	var authEnd = n
 	var i: I64 = 0
-	for i < rest.Len() {
-		let b = rest.ByteAt(i)
+	for i < n {
+		let b = bytes[i]
 		if b == b'/' || b == b'?' || b == b'#' {
 			authEnd = i
 			break
 		}
+		if b == b'@' {
+			return .Err(AcmeError.New(.InvalidUrl, "ACME URL must not contain userinfo"))
+		}
 		i += 1
 	}
-	let auth = rest.Slice(0, authEnd)
-	if auth.Len() == 0 {
+	if authEnd == 0 {
 		return .Err(AcmeError.New(.InvalidUrl, "ACME URL missing host"))
 	}
-	if auth.Contains("@") {
-		return .Err(AcmeError.New(.InvalidUrl, "ACME URL must not contain userinfo"))
-	}
-	if auth.ByteAt(0) == b'[' {
+	if bytes[0] == b'[' {
 		var closeIdx: I64 = -1
 		var j: I64 = 1
-		for j < auth.Len() {
-			if auth.ByteAt(j) == b']' {
+		for j < authEnd {
+			if bytes[j] == b']' {
 				closeIdx = j
 				break
 			}
@@ -41,12 +56,12 @@ fun ExtractUrlHost(rest: String) -> String ! AcmeError {
 		if closeIdx <= 1 {
 			return .Err(AcmeError.New(.InvalidUrl, "ACME URL has malformed IPv6 host"))
 		}
-		return .Ok(auth.Slice(1, closeIdx))
+		return .Ok(rest.Slice(1, closeIdx))
 	}
 	var colonIdx: I64 = -1
 	var k: I64 = 0
-	for k < auth.Len() {
-		if auth.ByteAt(k) == b':' {
+	for k < authEnd {
+		if bytes[k] == b':' {
 			colonIdx = k
 			break
 		}
@@ -56,27 +71,29 @@ fun ExtractUrlHost(rest: String) -> String ! AcmeError {
 		if colonIdx == 0 {
 			return .Err(AcmeError.New(.InvalidUrl, "ACME URL missing host before port"))
 		}
-		return .Ok(auth.Slice(0, colonIdx))
+		return .Ok(rest.Slice(0, colonIdx))
 	}
-	.Ok(auth)
+	.Ok(rest.Slice(0, authEnd))
 }
 
 /// Strictly validates an ACME URL. Rejects control characters, whitespace, and non-`https://`
 /// schemes (plain `http://` is permitted only when `allowLoopbackHttp` is true AND the host is loopback).
 pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeError {
-	if url.Len() == 0 {
+	let bytes = url.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
 		return .Err(AcmeError.New(.InvalidUrl, "ACME URL must not be empty"))
 	}
 	var i: I64 = 0
-	for i < url.Len() {
-		let b = url.ByteAt(i)
+	for i < n {
+		let b = bytes[i]
 		if b <= 0x20u8 || b == 0x7Fu8 {
 			return .Err(AcmeError.New(.InvalidUrl, "ACME URL contains control or whitespace character"))
 		}
 		i += 1
 	}
 	if url.StartsWith("https://") {
-		let host = match ExtractUrlHost(url.Slice(8, url.Len())) {
+		let host = match ExtractUrlHost(url.Slice(8, n)) {
 			.Ok(h) => h
 			.Err(e) => return .Err(e)
 		}
@@ -86,7 +103,7 @@ pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeErro
 		return .Ok(.())
 	}
 	if allowLoopbackHttp && url.StartsWith("http://") {
-		let host = match ExtractUrlHost(url.Slice(7, url.Len())) {
+		let host = match ExtractUrlHost(url.Slice(7, n)) {
 			.Ok(h) => h
 			.Err(e) => return .Err(e)
 		}
@@ -100,14 +117,15 @@ pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Unit ! AcmeErro
 
 /// Validates a DNS domain name or IP literal before sending it in an ACME order.
 pub fun ValidateDomain(domain: String) -> AcmeIdentifier ! AcmeError {
-	let n = domain.Len()
+	let bytes = domain.Bytes()
+	let n = bytes.Len()
 	if n == 0 || n > 253 {
 		return .Err(AcmeError.New(.Protocol, "invalid domain length"))
 	}
 	var hasUpper = false
 	var i: I64 = 0
 	for i < n {
-		let b = domain.ByteAt(i)
+		let b = bytes[i]
 		if b <= 0x20u8 || b == 0x7Fu8 || b == b'/' || b == b'\\' || b == b'@' || b == b'?' || b == b'#' {
 			return .Err(AcmeError.New(.Protocol, "invalid character in domain: " + domain))
 		}
@@ -127,13 +145,16 @@ pub fun ValidateDomain(domain: String) -> AcmeIdentifier ! AcmeError {
 	.Ok(AcmeIdentifier{ kind: "dns"; value: lower })
 }
 
+@NoGC
 fun IsIpv4Literal(s: String) -> Bool {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
 	var dots: I64 = 0
 	var val: I64 = 0
 	var digits: I64 = 0
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
+	for i < n {
+		let b = bytes[i]
 		if b == b'.' {
 			if digits == 0 || val > 255 {
 				return false
@@ -155,20 +176,22 @@ fun IsIpv4Literal(s: String) -> Bool {
 	dots == 3 && digits > 0 && val <= 255
 }
 
+@NoGC
 fun IsIpv6Literal(s: String) -> Bool {
-	if !s.Contains(":") {
-		return false
-	}
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var hasColon = false
 	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || b == b':' || b == b'.'
-		if !ok {
+	for i < n {
+		let b = bytes[i]
+		if b == b':' {
+			hasColon = true
+		} else if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || b == b'.') {
 			return false
 		}
 		i += 1
 	}
-	true
+	hasColon
 }
 
 fun ParseAcmeJson(raw: String, maxBytes: I64) -> json.Value ! AcmeError {
@@ -323,10 +346,11 @@ pub fun ParseOrderResponse(jsonStr: String, orderUrl: String, maxBytes: I64) -> 
 		.Ok(s) => s
 		.Err(e) => return .Err(e)
 	}
-	let identifiers: List[AcmeIdentifier] = []
+	var identifiers: List[AcmeIdentifier] = []
 	match obj.Get("identifiers") {
 		.Some(v) => match v {
 			.Arr(items) => {
+				identifiers = List[AcmeIdentifier].WithCapacity(items.Len())
 				var i: I64 = 0
 				for i < items.Len() {
 					match items[i] {
@@ -345,10 +369,11 @@ pub fun ParseOrderResponse(jsonStr: String, orderUrl: String, maxBytes: I64) -> 
 		}
 		.None => {}
 	}
-	let authzs: List[String] = []
+	var authzs: List[String] = []
 	match obj.Get("authorizations") {
 		.Some(v) => match v {
 			.Arr(items) => {
+				authzs = List[String].WithCapacity(items.Len())
 				var i: I64 = 0
 				for i < items.Len() {
 					match items[i] {
@@ -421,10 +446,11 @@ pub fun ParseAuthorizationResponse(jsonStr: String, authzUrl: String, maxBytes: 
 		}
 		.None => false
 	}
-	let challenges: List[AcmeChallenge] = []
+	var challenges: List[AcmeChallenge] = []
 	match obj.Get("challenges") {
 		.Some(v) => match v {
 			.Arr(items) => {
+				challenges = List[AcmeChallenge].WithCapacity(items.Len())
 				var i: I64 = 0
 				for i < items.Len() {
 					match items[i] {
@@ -468,15 +494,16 @@ pub fun ParseAuthorizationResponse(jsonStr: String, authzUrl: String, maxBytes: 
 
 /// Validates a challenge token against RFC 8555 §8.1 / base64url safe characters.
 pub fun ValidateChallengeToken(token: String) -> Unit ! AcmeError {
-	if token.Len() == 0 || token.Len() > 512 {
+	let bytes = token.Bytes()
+	let n = bytes.Len()
+	if n == 0 || n > 512 {
 		return .Err(AcmeError.New(.ChallengeFailed, "invalid ACME challenge token length"))
 	}
 	var i: I64 = 0
-	for i < token.Len() {
-		let b = token.ByteAt(i)
-		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
-			b == b'-' || b == b'_'
-		if !ok {
+	for i < n {
+		let b = bytes[i]
+		if !((b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+				b == b'-' || b == b'_') {
 			return .Err(AcmeError.New(.ChallengeFailed, "invalid character in ACME challenge token"))
 		}
 		i += 1

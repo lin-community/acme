@@ -9,6 +9,8 @@ pub struct Ed25519KeyPair {
 	pub publicKey: List[U8]
 }
 
+@NoGC
+@Inline
 fun SliceToArray32(src: Slice[U8]) -> Array[U8, 32] {
 	var out = Array[U8, 32].Zero()
 	var i: I64 = 0
@@ -37,14 +39,34 @@ def Ed25519KeyPair {
 
 	/// Generates a fresh random Ed25519 key pair using the OS CSPRNG.
 	pub fun Generate() -> Ed25519KeyPair ! AcmeError {
-		let seed = match rand.Bytes(32) {
-			.Ok(b) => b
-			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to read OS entropy: " + e.ToString()))
+		var seedArr = Array[U8, 32].Zero()
+		var i: I64 = 0
+		for i < 4 {
+			let word = match rand.U64() {
+				.Ok(w) => w
+				.Err(e) => {
+					crypto.Zeroize(seedArr.AsSlice())
+					return .Err(AcmeError.New(.Protocol, "failed to read OS entropy: " + e.ToString()))
+				}
+			}
+			let base = i * 8
+			seedArr[base] = word as U8
+			seedArr[base + 1] = (word >> 8u64) as U8
+			seedArr[base + 2] = (word >> 16u64) as U8
+			seedArr[base + 3] = (word >> 24u64) as U8
+			seedArr[base + 4] = (word >> 32u64) as U8
+			seedArr[base + 5] = (word >> 40u64) as U8
+			seedArr[base + 6] = (word >> 48u64) as U8
+			seedArr[base + 7] = (word >> 56u64) as U8
+			i += 1
 		}
-		defer {
-			crypto.Zeroize(seed.AsSlice())
-		}
-		Ed25519KeyPair.FromSeed(seed)
+		let pubArr = crypto.Ed25519PublicKey(seedArr)
+		let seedCopy = List[U8].WithCapacity(32)
+		seedCopy.AppendSlice(seedArr.AsSlice())
+		crypto.Zeroize(seedArr.AsSlice())
+		let pubList = List[U8].WithCapacity(32)
+		pubList.AppendSlice(pubArr.AsSlice())
+		.Ok(Ed25519KeyPair{ seed: seedCopy; publicKey: pubList })
 	}
 
 	/// Volatile-zeroizes the private Ed25519 seed in memory.

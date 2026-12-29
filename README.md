@@ -24,7 +24,7 @@ Add `acme` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/acme" = "0.3.0"
+"lin-community/acme" = "0.3.2"
 ```
 
 ## Quick Start
@@ -88,14 +88,14 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.20.2` (`aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `--opt speed`, `0 unsafe`):
 
-| Benchmark | Median | +/- | Mean | B/op | allocs/op | Notes |
+| Benchmark | v0.3.1 Baseline | v0.3.2 Optimized | Speedup | B/op | allocs/op | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `BenchBuildAcmeJws` | 8.6 ms | 23.3% | 9.4 ms | 2.6 KB | 23 | Dominated by pure-Lin Ed25519 signing (`crypto@0.1.8`) |
-| `BenchComputeDns01Txt` | 38.4 us | 22.3% | 43.1 us | 221 B | 5 | `std.hash.Sha256` + unpadded Base64URL |
-| `BenchBuildCsrDer` | 8.1 ms | 16.2% | 9.0 ms | 6.6 KB | 108 | Dominated by pure-Lin Ed25519 CSR signing via `asn1.BuildCsrDer` |
-| `BenchParseCertChain` | 541.8 us | 42.6% | 659.4 us | 28.6 KB | 315 | Full 2-cert PEM decode + strict DER X.509 v3 & SAN check |
+| `BenchParseCertChain` | 72.7 us | **25.0 us** | **2.91×** | 11.1 KB | 70 | 2-cert PEM decode + strict DER X.509 v3 & SAN check (`asn1 0.1.5`, `212 -> 70a`) |
+| `BenchBuildCsrDer` | 263.8 us | **198.6 us** | **1.33×** | 527 B | 5 | stack 44B SPKI + `asn1 0.1.5` CSR + Ed25519 sign (`89 -> 5a`) |
+| `BenchBuildAcmeJws` | 233.9 us | **200.1 us** | **1.17×** | 840 B | 4 | stack 512B signing input + direct JWS assembly + Ed25519 sign (`8 -> 4a`) |
+| `BenchComputeDns01Txt` | 326.6 ns | **281.9 ns** | **1.16×** | 48 B | 1 | `std.hash.Sha256` + unpadded Base64URL |
 
 ## Known Limitations
 
