@@ -50,12 +50,12 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "grove"
 git = "https://github.com/lin-community/grove.git"
-requested = "version:>=0.6.0"
-rev = "f9b4ffbc0c5d2d8dcddb00e4f8eda415030bfb14"
+requested = "version:>=0.7.0"
+rev = "4cd0b4b5994c8f0d6318533143082338f9f076ca"
 pkg = "lin-community/grove"
-version = "0.6.0"
+version = "0.7.0"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["bytes", "cron", "decimal", "gzip", "json_schema", "kv", "progress", "regex", "router", "table", "tar", "toml", "tzdb", "url", "ws", "yaml"]
+deps = ["bytes", "gzip", "url"]
 
 [[package]]
 name = "gzip"
@@ -163,12 +163,12 @@ deps = ["bytes"]
 [[package]]
 name = "tls"
 git = "https://github.com/lin-community/tls.git"
-requested = "version:>=0.3.6"
-rev = "b68aadee0623f952e798248445e3d286effe41b2"
+requested = "version:>=0.5.0"
+rev = "c0a974dad215aa685d5df1d3dcb84e4dc759ffcc"
 pkg = "lin-community/tls"
-version = "0.3.6"
+version = "0.5.0"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["crypto", "pqc"]
+deps = ["pqc"]
 
 [[package]]
 name = "toml"

@@ -41,7 +41,15 @@ def Ed25519KeyPair {
 			.Ok(b) => b
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to read OS entropy: " + e.ToString()))
 		}
+		defer {
+			crypto.Zeroize(seed.AsSlice())
+		}
 		Ed25519KeyPair.FromSeed(seed)
+	}
+
+	/// Volatile-zeroizes the private Ed25519 seed in memory.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.seed.AsSlice())
 	}
 
 	/// Signs `message` with this Ed25519 key pair, returning the 64-byte signature.
@@ -191,6 +199,11 @@ def AcmeAccountKey {
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate Ed25519 account key: " + e.ToString()))
 		}
 		AcmeAccountKey.FromEd25519KeyPair(kp)
+	}
+
+	/// Volatile-zeroizes private key material held by this account key.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.ed25519Seed.AsSlice())
 	}
 }
 
@@ -356,6 +369,13 @@ pub struct AcmeCertificate {
 	pub sanDns: List[String]
 	pub sanIps: List[String]
 	pub privateKeySeed: List[U8] = []
+}
+
+def AcmeCertificate {
+	/// Volatile-zeroizes the certificate's private key seed in memory.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.privateKeySeed.AsSlice())
+	}
 }
 
 /// Configuration options for `AcmeClient.New`.

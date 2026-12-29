@@ -59,6 +59,50 @@ pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> String ! AcmeError
 	}
 }
 
+/// Validates an RFC 8555 §6.5.1 `Replay-Nonce` header value:
+/// must be non-empty, bounded (`<= 1024`), and strictly base64url characters (`[A-Za-z0-9_-]`),
+/// rejecting CRLF, whitespace, padding `=`, and control bytes.
+pub fun ValidateReplayNonce(nonce: String) -> Unit ! AcmeError {
+	let n = nonce.Len()
+	if n == 0 || n > 1024 {
+		return .Err(AcmeError.New(.BadNonce, "Replay-Nonce length must be 1..=1024"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = nonce.ByteAt(i)
+		let ok = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_'
+		if !ok {
+			return .Err(AcmeError.New(.BadNonce, "Replay-Nonce contains non-base64url or control character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Returns the canonical RFC 7638 §3.1 RSA public JWK JSON string (`{"e":...,"kty":"RSA","n":...}`).
+pub fun CanonicalRsaPublicJwkJson(nBytes: Slice[U8], eBytes: Slice[U8]) -> String ! AcmeError {
+	if nBytes.Len() == 0 || eBytes.Len() == 0 {
+		return .Err(AcmeError.New(.Protocol, "RSA JWK modulus n and exponent e must be non-empty"))
+	}
+	let e = encoding.Base64UrlEncode(eBytes)
+	let n = encoding.Base64UrlEncode(nBytes)
+	let sb = StringBuilder.WithCapacity(30 + e.Len() + n.Len())
+	sb.Append(#"{"e":""#)
+	sb.Append(e)
+	sb.Append(#"","kty":"RSA","n":""#)
+	sb.Append(n)
+	sb.Append("\"}")
+	.Ok(sb.Build())
+}
+
+/// Computes the RFC 7638 §3.1 SHA-256 thumbprint for an RSA public key (`e,kty,n` canonical order).
+pub fun ComputeRsaJwkThumbprint(nBytes: Slice[U8], eBytes: Slice[U8]) -> String ! AcmeError {
+	let jwk = try CanonicalRsaPublicJwkJson(nBytes, eBytes)
+	let digest = hash.Sha256(jwk.Bytes())
+	.Ok(encoding.Base64UrlEncode(digest.AsSlice()))
+}
+
 /// Computes the RFC 7638 JWK SHA-256 thumbprint (base64url unpadded).
 pub fun ComputeJwkThumbprint(accountKey: AcmeAccountKey) -> String ! AcmeError {
 	let jwk = match CanonicalPublicJwkJson(accountKey) {
@@ -92,9 +136,7 @@ fun BuildJwsProtectedHeaderJson(
 	jwkJson: String,
 	kid: String,
 ) -> String ! AcmeError {
-	if nonce.Len() == 0 {
-		return .Err(AcmeError.New(.BadNonce, "JWS protected header requires non-empty nonce"))
-	}
+	try ValidateReplayNonce(nonce)
 	if url.Len() == 0 {
 		return .Err(AcmeError.New(.InvalidUrl, "JWS protected header requires non-empty url"))
 	}
@@ -103,6 +145,16 @@ fun BuildJwsProtectedHeaderJson(
 	}
 	if !useJwk && kid.Len() == 0 {
 		return .Err(AcmeError.New(.Protocol, "RFC 8555 requires 'kid' when 'jwk' is omitted"))
+	}
+	if !useJwk {
+		var ki: I64 = 0
+		for ki < kid.Len() {
+			let b = kid.ByteAt(ki)
+			if b <= 0x20u8 || b == 0x7Fu8 {
+				return .Err(AcmeError.New(.Protocol, "JWS protected header 'kid' contains control or whitespace character"))
+			}
+			ki += 1
+		}
 	}
 	let extra = if useJwk { jwkJson.Len() } else { kid.Len() + 2 }
 	let sb = StringBuilder.WithCapacity(48 + extra + nonce.Len() + url.Len())

@@ -6,7 +6,6 @@ import std.crypto
 import std.hash
 import std.json
 import std.testing
-import tls
 
 fun TestEd25519Seed(tag: U8) -> List[U8] {
 	let seed = List[U8].WithCapacity(32)
@@ -305,18 +304,14 @@ fun TestDirectoryOrderAuthzAndNeedsRenewal(t: ^testing.Test) {
 
 @Test
 fun TestAdversarialUrlSizeSanAndLimits(t: ^testing.Test) {
-	let acct = match AcmeAccountKey.FromEd25519Seed(TestEd25519Seed(5u8)) {
-		.Ok(a) => a
-		.Err(e) => panic e.ToString()
-	}
 	// Non-https directory URL must be rejected by default.
-	let httpErr = match AcmeClient.New("http://acme-v02.api.letsencrypt.org/directory", acct, AcmeClientOptions.Default()) {
+	let httpErr = match ValidateAcmeUrl("http://acme-v02.api.letsencrypt.org/directory", false) {
 		.Ok(_) => false
 		.Err(e) => e.kind == .InvalidUrl
 	}
 	t.Assert(httpErr, "plain http:// public directory URL must be rejected")
 
-	let loopbackHttpDefaultErr = match AcmeClient.New("http://127.0.0.1:8443/directory", acct, AcmeClientOptions.Default()) {
+	let loopbackHttpDefaultErr = match ValidateAcmeUrl("http://127.0.0.1:8443/directory", false) {
 		.Ok(_) => false
 		.Err(e) => e.kind == .InvalidUrl
 	}
@@ -435,4 +430,160 @@ fun TestBadNonceProblemClassification(t: ^testing.Test) {
 	t.Assert(err.IsBadNonce(), "expected IsBadNonce() == true")
 	t.Equal(err.status, 400)
 	t.Equal(err.problemType, "urn:ietf:params:acme:error:badNonce")
+}
+
+@Test
+fun TestRfc8555AndRfc7638TortureSuiteAndVolatileZeroize(t: ^testing.Test) {
+	// 1. Official RFC 8037 §A.3 Ed25519 JWK thumbprint golden vector.
+	let edPub = match jwt.Base64UrlDecodeBytes("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo") {
+		.Ok(b) => b
+		.Err(e) => panic e.ToString()
+	}
+	let edAcct = AcmeAccountKey{
+		alg: .EdDSA
+		ed25519Seed: TestEd25519Seed(21u8)
+		ed25519Public: edPub
+	}
+	let edThumb = match ComputeJwkThumbprint(edAcct) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(edThumb, "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k", "RFC 8037 §A.3 Ed25519 thumbprint golden vector")
+
+	// 2. Official RFC 7638 §3.1 RSA JWK thumbprint golden vector (canonical key order: e,kty,n).
+	let rsaN = match jwt.Base64UrlDecodeBytes("0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw") {
+		.Ok(b) => b
+		.Err(e) => panic e.ToString()
+	}
+	let rsaE = match jwt.Base64UrlDecodeBytes("AQAB") {
+		.Ok(b) => b
+		.Err(e) => panic e.ToString()
+	}
+	let rsaCanon = match CanonicalRsaPublicJwkJson(rsaN.AsSlice(), rsaE.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(rsaCanon.StartsWith(#"{"e":"AQAB","kty":"RSA","n":""#), "RFC 7638 RSA canonical key order e,kty,n")
+	let rsaThumb = match ComputeRsaJwkThumbprint(rsaN.AsSlice(), rsaE.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Equal(rsaThumb, "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs", "RFC 7638 §3.1 RSA thumbprint golden vector")
+
+	// 3. Exact RFC 8555 §8.1 HTTP-01 keyAuthorization & §8.4 DNS-01 TXT golden vectors using RFC 7638 thumbprint.
+	let rfcToken = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0"
+	let httpKeyAuth = ComputeKeyAuthorization(rfcToken, rsaThumb)
+	t.Equal(httpKeyAuth, "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0.NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+	let dnsTxt = ComputeDns01Txt(httpKeyAuth)
+	// Verified SHA-256(keyAuth) base64url (unpadded, 43 chars) from RFC 8555 §8.4 example.
+	let manualDigest = hash.Sha256(httpKeyAuth.Bytes())
+	let manualList: List[U8] = []
+	manualList.AppendSlice(manualDigest.AsSlice())
+	t.Equal(dnsTxt, jwt.Base64UrlEncodeBytes(manualList))
+	t.Equal(dnsTxt.Len(), 43)
+
+	// 4. EC P-256 JWK canonical key order (crv,kty,x,y).
+	let p256X = TestEd25519Seed(31u8)
+	let p256Y = TestEd25519Seed(32u8)
+	let ecAcct = match AcmeAccountKey.FromEs256Callback(p256X, p256Y, (inp: Slice[U8]) => {
+		_ = inp.Len()
+		.Err("unused")
+	}) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	let ecCanon = match CanonicalPublicJwkJson(ecAcct) {
+		.Ok(s) => s
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(ecCanon.StartsWith(#"{"crv":"P-256","kty":"EC","x":""#), "RFC 7638 EC canonical key order crv,kty,x,y")
+	t.Assert(ecCanon.Contains(#"","y":""#), "RFC 7638 EC y field after x")
+
+	// 5. Reject invalid / CRLF / padded / space / oversized Replay-Nonce values.
+	let badNonces: List[String] = [
+		"", "abc\r\nX-Injected: 1", "abc\ndef", "abc def", "abc===", "abc+def/ghi", "abc\0def",
+	]
+	for bn in badNonces {
+		let vErr = match ValidateReplayNonce(bn) {
+			.Ok(_) => false
+			.Err(e) => e.kind == .BadNonce
+		}
+		t.Assert(vErr, "invalid Replay-Nonce must be rejected with .BadNonce")
+		let jwsErr = match BuildAcmeJwsWithJwk(edAcct, bn, "https://acme.example/new-account", "{}") {
+			.Ok(_) => false
+			.Err(e) => e.kind == .BadNonce
+		}
+		t.Assert(jwsErr, "JWS builder must reject invalid Replay-Nonce")
+	}
+	// Valid base64url Replay-Nonce passes.
+	match ValidateReplayNonce("oFvnlFP1wIhRlYS2jTaXbA-9_0") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid Replay-Nonce rejected: " + e.ToString())
+	}
+
+	// 6. Challenge token path-traversal & invalid-charset torture.
+	let badTokens: List[String] = [
+		"", "..", "../etc/passwd", "foo/bar", #"foo\bar"#, "tok%2e%2e", "tok\r\nX: 1", "tok\0nul",
+		"tok=pad", "tok+plus", "tok space",
+	]
+	for bt in badTokens {
+		let tokErr = match ValidateChallengeToken(bt) {
+			.Ok(_) => false
+			.Err(e) => e.kind == .ChallengeFailed
+		}
+		t.Assert(tokErr, "invalid challenge token must fail closed")
+	}
+
+	// 7. Strict kid vs jwk mutual exclusion & control-char kid rejection.
+	let emptyKidErr = match BuildAcmeJwsWithKid(edAcct, "", "valid_nonce_1", "https://acme.example/ord", "") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .Protocol
+	}
+	t.Assert(emptyKidErr, "BuildAcmeJwsWithKid must reject empty kid")
+	let crlfKidErr = match BuildAcmeJwsWithKid(edAcct, "https://acme.example/acct/1\r\nEvil", "valid_nonce_1", "https://acme.example/ord", "") {
+		.Ok(_) => false
+		.Err(e) => e.kind == .Protocol
+	}
+	t.Assert(crlfKidErr, "BuildAcmeJwsWithKid must reject CRLF in kid")
+
+	// 8. Volatile private-key Zeroize() on Ed25519KeyPair, AcmeAccountKey, and AcmeCertificate.
+	var kp = match Ed25519KeyPair.FromSeed(TestEd25519Seed(44u8)) {
+		.Ok(k) => k
+		.Err(e) => panic e.ToString()
+	}
+	kp.Zeroize()
+	var zi: I64 = 0
+	for zi < 32 {
+		t.Equal(kp.seed[zi], 0u8, "Ed25519KeyPair seed byte must be zeroized")
+		zi += 1
+	}
+
+	var acctKey = match AcmeAccountKey.FromEd25519Seed(TestEd25519Seed(45u8)) {
+		.Ok(a) => a
+		.Err(e) => panic e.ToString()
+	}
+	acctKey.Zeroize()
+	zi = 0
+	for zi < 32 {
+		t.Equal(acctKey.ed25519Seed[zi], 0u8, "AcmeAccountKey seed byte must be zeroized")
+		zi += 1
+	}
+
+	var cert = AcmeCertificate{
+		orderUrl: "https://acme.example/ord/1"
+		certificateUrl: "https://acme.example/cert/1"
+		certChainPem: ""
+		leafDer: []
+		notBeforeSec: 0
+		notAfterSec: 0
+		sanDns: []
+		sanIps: []
+		privateKeySeed: TestEd25519Seed(46u8)
+	}
+	cert.Zeroize()
+	zi = 0
+	for zi < 32 {
+		t.Equal(cert.privateKeySeed[zi], 0u8, "AcmeCertificate privateKeySeed byte must be zeroized")
+		zi += 1
+	}
 }

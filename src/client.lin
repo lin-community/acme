@@ -140,7 +140,7 @@ def AcmeClient {
 	fun SaveNonce(self, resp: gh.Response) {
 		match resp.Header("Replay-Nonce") {
 			.Some(n) => {
-				if n.Len() > 0 && n.Len() <= 1024 {
+				if let .Ok(_) = ValidateReplayNonce(n) {
 					self.AcquireLock()
 					if (*self.state).nonces.Len() < 16 {
 						(*self.state).nonces.Push(n)
@@ -223,10 +223,10 @@ def AcmeClient {
 		}
 		match resp.Header("Replay-Nonce") {
 			.Some(n) => {
-				if n.Len() == 0 {
-					return .Err(AcmeError.New(.BadNonce, "ACME newNonce response contained empty Replay-Nonce"))
+				match ValidateReplayNonce(n) {
+					.Ok(_) => .Ok(n)
+					.Err(e) => .Err(e)
 				}
-				.Ok(n)
 			}
 			.None => .Err(AcmeError.New(.BadNonce, "ACME newNonce response missing Replay-Nonce header"))
 		}
@@ -452,13 +452,16 @@ def AcmeClient {
 
 	/// Runs the full RFC 8555 issuance flow using a freshly generated Ed25519 certificate key.
 	pub fun RequestCertificate(var self, domains: List[String], hook: ChallengeHook) -> AcmeCertificate ! AcmeError {
-		let certKp = match Ed25519KeyPair.Generate() {
+		var certKp = match Ed25519KeyPair.Generate() {
 			.Ok(k) => k
 			.Err(e) => return .Err(AcmeError.New(.Protocol, "failed to generate certificate Ed25519 key: " + e.ToString()))
 		}
 		let csrDer = match BuildEd25519CsrDer(domains, certKp) {
 			.Ok(d) => d
-			.Err(e) => return .Err(e)
+			.Err(e) => {
+				certKp.Zeroize()
+				return .Err(e)
+			}
 		}
 		match self.RequestCertificateWithCsr(domains, hook, csrDer) {
 			.Ok(cert) => {
@@ -474,7 +477,10 @@ def AcmeClient {
 					privateKeySeed: certKp.seed
 				})
 			}
-			.Err(e) => .Err(e)
+			.Err(e) => {
+				certKp.Zeroize()
+				.Err(e)
+			}
 		}
 	}
 
