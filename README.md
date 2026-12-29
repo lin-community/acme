@@ -1,11 +1,13 @@
 # acme
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin RFC 8555 ACME v2 client built on a Sans-IO protocol core and a `grove.http` TLS 1.3 transport driver.
 
 ## Features
 
 - **Sans-IO RFC 8555 Core (`src/protocol.lin`, `src/jws.lin`, `src/cert.lin`)**: Directory, Order, Authorization, Challenge, and RFC 7807 Problem JSON codecs with strict URL checks and pre-allocation limits.
-- **Account Keys (`EdDSA` / `ES256`)**: Native Ed25519 account key signing via `lin-community/crypto` and callback-backed P-256 (`ES256`) signing with RFC 7638 canonical JWK thumbprints.
+- **Account Keys (`EdDSA` / `ES256`)**: Native Ed25519 account key signing via `std.crypto` (`Ed25519KeyPair`, zero external `crypto` package dependency) and callback-backed P-256 (`ES256`) signing with RFC 7638 canonical JWK thumbprints.
 - **Strict JWS Switching**: Automatically emits `jwk` (never `kid`) on registration (`newAccount`) and `kid` (never `jwk`) on subsequent requests, including POST-as-GET empty payloads.
 - **Replay-Nonce & `badNonce` Recovery**: Caches `Replay-Nonce` headers, refreshes via `HEAD newNonce`, and retries `urn:ietf:params:acme:error:badNonce` up to `maxNonceRetries` (hard-capped at `3`).
 - **Pluggable `HTTP-01` / `DNS-01` Hooks (P8 Lock-Free)**: `ChallengeHook.present` and `ChallengeHook.cleanup` are always invoked strictly outside the internal `Channel[Bool]` state lock, and cleanup runs on both success and failure paths.
@@ -14,7 +16,7 @@ Pure-Lin RFC 8555 ACME v2 client built on a Sans-IO protocol core and a `grove.h
 
 ## Requirements
 
-- [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0` (verified on `0.20.2`)
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
 
 ## Installation
 
@@ -22,7 +24,7 @@ Add `acme` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/acme" = ">=0.1.0"
+"lin-community/acme" = "0.3.0"
 ```
 
 ## Quick Start
@@ -82,7 +84,7 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 | `src/jws.lin` | RFC 7638 JWK thumbprint, RFC 8555 JWS `jwk`/`kid` switching, `ComputeKeyAuthorization`, `ComputeDns01Txt` |
 | `src/protocol.lin` | URL/domain validation, Directory/Order/Authorization/Problem JSON codecs |
 | `src/cert.lin` | `asn1`-backed Ed25519 CSR builder, chain/SAN validation, `NeedsRenewalAt` |
-| `src/client.lin` | `HAS_NET` `AcmeClient` driver over `grove.http` with lock-free hooks (uses `import grove.http as gh` for `#ISSUE-058`) |
+| `src/client.lin` | `HAS_NET` `AcmeClient` driver over `grove.http` (`features = ["http"]`, `>=0.7.0`) and `tls >=0.5.0` with lock-free hooks |
 
 ## Performance Baselines
 
@@ -100,8 +102,8 @@ Measured with `lin bench . --samples 5 --time 200ms` on `Lin 0.20.2` (`aarch64-m
 - `NeedsRenewalAt` relies on the caller's clock; leave safety margin for local clock skew (`notAfterSec <= notBeforeSec` always returns `true`).
 - Only `HTTP-01` and `DNS-01` challenge hooks are supported (`TLS-ALPN-01` is not yet implemented).
 - Cloud provider DNS SDK integrations are intentionally out of scope; inject them through `ChallengeHook`.
-- On `Lin 0.20.2`, `src/client.lin` aliases `import grove.http as gh` to avoid the transitive `std.http` module-name ambiguity with `tls` (`#ISSUE-058`).
-- `EdDSA` signing uses pure-Lin `crypto@0.1.8`; once `Lin 0.21.0` ships native `std.crypto`, signing latency can drop substantially.
+- `src/client.lin` aliases `import grove.http as gh` to avoid transitive `std.http` module-name ambiguity with `tls`.
+- `0.3.0` migrates `EdDSA` signing from the legacy external `crypto` package to `std.crypto` (`Ed25519KeyPair`), uses zero-copy DNS-01/JWK/JWS assembly with RFC 8410 Ed25519 SPKI prefix and direct JSON payload builders, and aligns with `tls >=0.5.0` and `grove >=0.7.0` (`features = ["http"]`).
 
 ## License
 

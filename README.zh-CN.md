@@ -1,11 +1,13 @@
 # acme
 
+[English](README.md) | 简体中文
+
 基于 Sans-IO 协议核心与 `grove.http` TLS 1.3 传输驱动的纯 Lin RFC 8555 ACME v2 客户端。
 
 ## 功能特性
 
 - **Sans-IO RFC 8555 协议核心（`src/protocol.lin`、`src/jws.lin`、`src/cert.lin`）**：完整实现 Directory、Order、Authorization、Challenge 与 RFC 7807 Problem JSON 编解码，内置严格 URL 校验与分配前预算控制。
-- **账户密钥（`EdDSA` / `ES256`）**：原生集成 `lin-community/crypto` Ed25519 签名，并支持外部回调式 P-256（`ES256`）签名与 RFC 7638 规范 JWK 指纹计算。
+- **账户密钥（`EdDSA` / `ES256`）**：原生使用标准库 `std.crypto`（`Ed25519KeyPair`，已移除外部 `crypto` 包依赖），并支持外部回调式 P-256（`ES256`）签名与 RFC 7638 规范 JWK 指纹计算。
 - **严格 `jwk` / `kid` JWS 切换**：`newAccount` 注册请求强制使用 `jwk`（禁带 `kid`），后续请求强制使用 `kid`（禁带 `jwk`），并支持 POST-as-GET 空载荷签名。
 - **`Replay-Nonce` 管理与 `badNonce` 自动重试**：自动缓存响应头 `Replay-Nonce`，缺失时通过 `HEAD newNonce` 刷新，遇到 `urn:ietf:params:acme:error:badNonce` 最多重试 3 次。
 - **可插拔 `HTTP-01` / `DNS-01` 钩子（P8 锁外回调）**：`ChallengeHook.present` 与 `ChallengeHook.cleanup` 严格在 `Channel[Bool]` 状态锁之外调用，且成功与失败路径均保证执行清理回调。
@@ -14,7 +16,7 @@
 
 ## 环境要求
 
-- [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`（已在 `0.20.2` 实测通过）
+- [Lin](https://github.com/linlang-dev/lin) `>= 0.22.0`
 
 ## 安装
 
@@ -22,7 +24,7 @@
 
 ```toml
 [dependencies]
-"lin-community/acme" = ">=0.1.0"
+"lin-community/acme" = "0.3.0"
 ```
 
 ## 快速开始
@@ -82,7 +84,7 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 | `src/jws.lin` | RFC 7638 JWK 指纹、RFC 8555 JWS `jwk`/`kid` 严格切换、`ComputeKeyAuthorization`、`ComputeDns01Txt` |
 | `src/protocol.lin` | URL/域名校验，Directory/Order/Authorization/Problem JSON 编解码 |
 | `src/cert.lin` | 基于 `asn1` 的 Ed25519 CSR 构建、证书链/SAN 校验与 `NeedsRenewalAt` |
-| `src/client.lin` | `HAS_NET` 传输层 `AcmeClient`（使用 `import grove.http as gh` 规避 `#ISSUE-058`） |
+| `src/client.lin` | `HAS_NET` 传输层 `AcmeClient`（基于 `grove.http` `features = ["http"]` `>=0.7.0` 与 `tls >=0.5.0`） |
 
 ## 性能基准（Performance Baselines）
 
@@ -100,8 +102,8 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 - `NeedsRenewalAt` 依赖调用方传入的时钟，建议预留本地时钟偏移安全余量（当 `notAfterSec <= notBeforeSec` 时直接返回 `true`）。
 - 仅支持 `HTTP-01` 与 `DNS-01` 钩子，暂不包含 `TLS-ALPN-01`。
 - 未内置云厂商私有 DNS SDK，需通过 `ChallengeHook` 自行注入。
-- 在 `Lin 0.20.2` 下，`src/client.lin` 使用 `import grove.http as gh` 规避与 `tls` 传递依赖 `std.http` 的模块名冲突（`#ISSUE-058`）。
-- `EdDSA` 签名当前依赖纯 Lin `crypto@0.1.8`，待 `Lin 0.21.0` 提供官方原生 `std.crypto` 后可显著降低签名耗时。
+- `src/client.lin` 使用 `import grove.http as gh` 别名避免与 `tls` 传递依赖 `std.http` 的模块名冲突。
+- `0.3.0` 已将 `EdDSA` 签名从外部 `crypto` 包迁移至标准库 `std.crypto`（`Ed25519KeyPair`），完成 DNS-01/JWK/JWS 零拷贝组装、RFC 8410 Ed25519 SPKI 前缀与直接 JSON 载荷构建，并对齐 `tls >=0.5.0` 与 `grove >=0.7.0`（`features = ["http"]`）。
 
 ## 开源协议
 
