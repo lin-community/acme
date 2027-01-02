@@ -1,90 +1,45 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# acme 0.3.4 — Pure-Lin RFC 8555 ACME v2 Client
 
-> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+> Pure-Lin (`[pure]`, 0 unsafe, 0 FFI) RFC 8555 ACME v2 certificate client with Sans-IO protocol core, EdDSA/ES256 JWS strict jwk/kid switching, pluggable lock-free HTTP-01/DNS-01 hooks, CSR finalization, X.509 chain/SAN validation, and deterministic renewal checks for Lin >= 0.22.0.
+> Repository: https://github.com/lin-community/acme
+> License: Apache-2.0
+> Dependencies: lin-community/asn1 >=0.1.5, lin-community/grove >=0.7.0 (features=["http"]), lin-community/jwt >=0.4.0, lin-community/tls >=0.5.0
 
-## Syntax & Anti-Hallucination Quick Reference
-- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
-- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
-- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
-- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
-- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
-- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
-- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
-- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
-- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+## Install
 
-## Module `src` [Requires: `HAS_NET`]
-Sans-IO PKCS#10 CSR builder, X.509 certificate chain SAN validator, and deterministic renewal check.
-- `pub fun BuildEd25519SpkiDer(pubKey32: List[U8]) -> Result[List[U8],AcmeError]` — Encodes an Ed25519 SubjectPublicKeyInfo (SPKI) DER structure using `asn1`.
-- `pub fun BuildEd25519CsrDer(domains: List[String], kp: crypto.Ed25519KeyPair) -> Result[List[U8],AcmeError]` — Builds a strict PKCS#10 DER CSR for `domains` signed by an Ed25519 key pair via `asn1.BuildCsrDer`.
-- `pub fun CertMatchesIdentifier(summary: asn1.X509Summary, ident: AcmeIdentifier) -> Bool` — Matches a requested domain or IP against a certificate's SAN lists (RFC 6125 wildcard matching for DNS).
-- `pub fun ParseAndValidateCertChain(certChainPem: String, domains: List[String], nowSec: I64, maxBytes: I64) -> Result[asn1.X509Summary,AcmeError]` — Parses a PEM certificate chain via `asn1`, validates leaf SANs match every requested domain,
-- `pub fun NeedsRenewalAt(notAfterSec: I64, notBeforeSec: I64, nowSec: I64, renewRatio: F64) -> Bool` — Deterministic certificate renewal decision (P7).
-- `pub struct AcmeClient { /* private fields */ }` — RFC 8555 ACME v2 client with automatic `Replay-Nonce` management, `badNonce` retries
-- `pub fun AcmeClient.New(directoryUrl: String, accountKey: AcmeAccountKey, opts: AcmeClientOptions) -> Result[AcmeClient,AcmeError]` — Constructs a new `AcmeClient` after validating `directoryUrl` and limits.
-- `pub fun AcmeClient.Thumbprint(self) -> String` — Returns the RFC 7638 SHA-256 thumbprint of the account key.
-- `pub fun AcmeClient.AccountUrl(self) -> String` — Returns the cached account URL (`kid`), or `""` before `EnsureAccount` completes.
-- `pub fun AcmeClient.Directory(self) -> AcmeDirectory` — Returns the cached ACME directory metadata (empty fields if not yet fetched).
-- `pub fun AcmeClient.Close(self)` — Closes idle HTTP resources held by this client.
-- `pub fun AcmeClient.EnsureAccount(var self) -> Result[AcmeAccount,AcmeError]` — Ensures an ACME account is registered for `accountKey` and caches its `kid` URL.
-- `pub fun AcmeClient.RequestCertificate(var self, domains: List[String], hook: ChallengeHook) -> Result[AcmeCertificate,AcmeError]` — Runs the full RFC 8555 issuance flow using a freshly generated Ed25519 certificate key.
-- `pub fun AcmeClient.RequestCertificateWithCsr(var self, domains: List[String], hook: ChallengeHook, csrDer: List[U8]) -> Result[AcmeCertificate,AcmeError]` — Runs the full RFC 8555 issuance flow with a caller-supplied DER-encoded PKCS#10 CSR.
-- `pub enum AcmeErrorKind { Protocol BadNonce ChallengeFailed InvalidUrl CertMismatch LimitExceeded Network Tls }` — Classification of errors returned by `acme`.
-- `pub fun AcmeErrorKind.Eq(self, other: AcmeErrorKind) -> Bool` — Returns true when both error kinds are identical.
-- `pub fun AcmeErrorKind.ToString(self) -> String` — Returns a stable lowercase identifier for this error kind.
-- `pub struct AcmeError { pub kind: AcmeErrorKind pub message: String pub status: I64 pub problemType: String }` — Structured error returned by all fallible functions in `acme`.
-- `pub fun AcmeError.New(kind: AcmeErrorKind, message: String) -> AcmeError` — Creates a new `AcmeError` with `kind` and `message`.
-- `pub fun AcmeError.WithStatus(kind: AcmeErrorKind, status: I64, message: String) -> AcmeError` — Creates a new `AcmeError` annotated with an HTTP status code.
-- `pub fun AcmeError.NewProblem(kind: AcmeErrorKind, status: I64, problemType: String, detail: String) -> AcmeError` — Creates a new `AcmeError` from an RFC 7807 ACME problem document.
-- `pub fun AcmeError.IsBadNonce(self) -> Bool` — Returns true when this error represents an RFC 8555 `badNonce` problem.
-- `pub fun AcmeError.ToString(self) -> String` — Formats this error as `kind: message` (including HTTP status when non-zero).
-- `pub fun CanonicalPublicJwkJson(accountKey: AcmeAccountKey) -> Result[String,AcmeError]` — Returns the canonical RFC 7638 public JWK JSON string (keys in lexicographical order, no whitespace).
-- `pub fun ComputeJwkThumbprint(accountKey: AcmeAccountKey) -> Result[String,AcmeError]` — Computes the RFC 7638 JWK SHA-256 thumbprint (base64url unpadded).
-- `pub fun ComputeKeyAuthorization(token: String, jwkThumbprint: String) -> String` — Computes the RFC 8555 §8.1 key authorization string: `token || "." || base64url(Thumbprint(accountKey))`.
-- `pub fun ComputeDns01Txt(keyAuth: String) -> String` — Computes the RFC 8555 §8.4 `DNS-01` TXT record value: `base64url(SHA-256(keyAuth))`.
-- `pub fun BuildAcmeJwsWithJwk(accountKey: AcmeAccountKey, nonce: String, url: String, payloadJson: String) -> Result[String,AcmeError]` — Builds an RFC 8555 §6.2 Flattened JWS JSON payload using embedded `jwk` (for `newAccount` / `revokeCert`).
-- `pub fun BuildAcmeJwsWithKid(accountKey: AcmeAccountKey, kid: String, nonce: String, url: String, payloadJson: String) -> Result[String,AcmeError]` — Builds an RFC 8555 §6.2 Flattened JWS JSON payload using account URL `kid` (strictly omitting `jwk`).
-- `pub fun BuildAcmeJws(accountKey: AcmeAccountKey, kid: String, nonce: String, url: String, payloadJson: String) -> Result[String,AcmeError]` — Builds an RFC 8555 JWS switching strictly between `jwk` (when `kid == ""`) and `kid` (when non-empty).
-- `pub fun IsLoopbackHost(host: String) -> Bool` — Checks whether `host` (without port, IPv6 unbracketed) is a loopback address.
-- `pub fun ValidateAcmeUrl(url: String, allowLoopbackHttp: Bool) -> Result[Unit,AcmeError]` — Strictly validates an ACME URL. Rejects control characters, whitespace, and non-`https://`
-- `pub fun ValidateDomain(domain: String) -> Result[AcmeIdentifier,AcmeError]` — Validates a DNS domain name or IP literal before sending it in an ACME order.
-- `pub fun ParseDirectory(jsonStr: String, maxBytes: I64, allowLoopbackHttp: Bool) -> Result[AcmeDirectory,AcmeError]` — Parses an RFC 8555 Directory JSON document and validates all required endpoint URLs.
-- `pub fun ParseProblemDocument(jsonStr: String, fallbackStatus: I64) -> AcmeProblem` — Parses an RFC 7807 ACME problem document returned on 4xx/5xx responses.
-- `pub fun ErrorFromProblem(status: I64, body: String) -> AcmeError` — Converts an HTTP error response into a structured `AcmeError`, classifying `badNonce`.
-- `pub fun ParseOrderStatus(status: String) -> Result[AcmeOrderStatus,AcmeError]` — Parses an RFC 8555 order status string.
-- `pub fun ParseOrderResponse(jsonStr: String, orderUrl: String, maxBytes: I64) -> Result[AcmeOrder,AcmeError]` — Parses an RFC 8555 Order JSON object.
-- `pub fun ParseAuthorizationResponse(jsonStr: String, authzUrl: String, maxBytes: I64) -> Result[AcmeAuthorization,AcmeError]` — Parses an RFC 8555 Authorization JSON object.
-- `pub fun ValidateChallengeToken(token: String) -> Result[Unit,AcmeError]` — Validates a challenge token against RFC 8555 §8.1 / base64url safe characters.
-- `pub fun SelectChallenge(authz: AcmeAuthorization, preferredType: AcmeChallengeType) -> Result[AcmeChallenge,AcmeError]` — Selects the challenge matching `preferredType` from an authorization object.
-- `pub fun BuildNewAccountPayload(contact: List[String], termsOfServiceAgreed: Bool, onlyReturnExisting: Bool) -> String` — Builds the JSON payload for `newAccount`.
-- `pub fun BuildNewOrderPayload(domains: List[String]) -> Result[String,AcmeError]` — Builds the JSON payload for `newOrder` after validating every requested domain/IP.
-- `pub fun BuildFinalizePayload(csrDer: List[U8]) -> String` — Builds the JSON payload for order finalization (`{"csr":"<base64url(der)>"}`).
-- `pub struct AcmeLimits { pub maxResponseBytes: I64 pub maxNonceRetries: I64 pub maxPollAttempts: I64 }` — Hard budgets controlling untrusted ACME server responses and retry/polling loops.
-- `pub fun AcmeLimits.Default() -> AcmeLimits` — Returns default RFC 8555 safety limits (`1 MiB`, `3` nonce retries, `30` polls).
-- `pub fun AcmeLimits.Validate(self) -> Result[Unit,AcmeError]` — Validates that all budget fields are strictly positive.
-- `pub struct AcmeDirectory { pub newNonce: String pub newAccount: String pub newOrder: String pub revokeCert: String pub keyChange: String pub newAuthz: String }` — Parsed RFC 8555 §7.1.1 Directory resource URLs.
-- `pub enum AcmeKeyAlg { EdDSA ES256 }` — Supported JWS signing algorithms for ACME account keys.
-- `pub fun AcmeKeyAlg.Eq(self, other: AcmeKeyAlg) -> Bool` — Returns true when both signing algorithms match.
-- `pub fun AcmeKeyAlg.ToString(self) -> String` — Returns the RFC 7518 JWS `"alg"` header value (`"EdDSA"` or `"ES256"`).
-- `pub struct AcmeAccountKey { pub alg: AcmeKeyAlg pub ed25519Seed: List[U8] pub ed25519Public: List[U8] pub p256X: List[U8] pub p256Y: List[U8] pub signFn: Func(Slice[U8])->Result[List[U8],String] }` — Account signing key supporting native `EdDSA` (Ed25519) and callback-backed `ES256` (P-256).
-- `pub fun AcmeAccountKey.FromEd25519Seed(seed32: List[U8]) -> Result[AcmeAccountKey,AcmeError]` — Constructs an `EdDSA` account key from a 32-byte Ed25519 seed.
-- `pub fun AcmeAccountKey.FromEd25519KeyPair(kp: crypto.Ed25519KeyPair) -> Result[AcmeAccountKey,AcmeError]` — Constructs an `EdDSA` account key from an existing `crypto.Ed25519KeyPair`.
-- `pub fun AcmeAccountKey.FromEs256Callback(x32: List[U8], y32: List[U8], signFn: Func(Slice[U8])->Result[List[U8],String]) -> Result[AcmeAccountKey,AcmeError]` — Constructs an `ES256` (P-256) account key backed by an external signing callback.
-- `pub fun AcmeAccountKey.GenerateEd25519() -> Result[AcmeAccountKey,AcmeError]` — Generates a fresh random `EdDSA` (Ed25519) account key using the OS CSPRNG.
-- `pub struct AcmeAccount { pub url: String pub status: String pub contact: List[String] pub ordersUrl: String }` — Account signing key supporting native `EdDSA` (Ed25519) and callback-backed `ES256` (P-256).
-- `pub struct AcmeIdentifier { pub kind: String pub value: String }` — RFC 8555 identifier (`"dns"` or `"ip"`).
-- `pub enum AcmeChallengeType { Http01 Dns01 }` — Supported ACME challenge types (`HTTP-01` and `DNS-01`).
-- `pub fun AcmeChallengeType.Eq(self, other: AcmeChallengeType) -> Bool` — Returns true when both challenge types are identical.
-- `pub fun AcmeChallengeType.ToString(self) -> String` — Returns the RFC 8555 wire challenge type (`"http-01"` or `"dns-01"`).
-- `pub struct AcmeChallenge { pub challengeType: String pub url: String pub status: String pub token: String pub errorDetail: String }` — RFC 8555 challenge descriptor inside an authorization object.
-- `pub struct AcmeAuthorization { pub url: String pub identifier: AcmeIdentifier pub status: String pub expires: String pub wildcard: Bool pub challenges: List[AcmeChallenge] }` — RFC 8555 authorization object associated with an order identifier.
-- `pub enum AcmeOrderStatus { Pending Ready Processing Valid Invalid }` — RFC 8555 §7.1.6 order status enumeration.
-- `pub fun AcmeOrderStatus.Eq(self, other: AcmeOrderStatus) -> Bool` — Returns true when both statuses match.
-- `pub fun AcmeOrderStatus.ToString(self) -> String` — Returns the RFC 8555 wire status string.
-- `pub struct AcmeOrder { pub url: String pub status: AcmeOrderStatus pub expires: String pub identifiers: List[AcmeIdentifier] pub authorizations: List[String] pub finalizeUrl: String pub certificateUrl: String pub errorDetail: String }` — Parsed RFC 8555 order object.
-- `pub struct AcmeProblem { pub status: I64 pub problemType: String pub detail: String }` — Parsed RFC 7807 ACME problem document.
-- `pub struct ChallengeHook { pub challengeType: AcmeChallengeType pub present: Func(AcmeChallengeType,String,String,String)->Result[Unit,String] pub cleanup: Func(AcmeChallengeType,String,String)->Unit }` — Pluggable challenge fulfillment hook invoked OUTSIDE any internal mutex lock (P8).
-- `pub struct AcmeCertificate { pub orderUrl: String pub certificateUrl: String pub certChainPem: String pub leafDer: List[U8] pub notBeforeSec: I64 pub notAfterSec: I64 pub sanDns: List[String] pub sanIps: List[String] pub privateKeySeed: List[U8] }` — Issued certificate chain bundle validated against the requested domains.
-- `pub struct AcmeClientOptions { pub contact: List[String] pub termsOfServiceAgreed: Bool pub limits: AcmeLimits pub pollIntervalMs: I64 pub connectTimeoutMs: I64 pub ioTimeoutMs: I64 pub userAgent: String pub customRootCasPem: String pub insecureSkipVerify: Bool pub allowLoopbackHttp: Bool pub nowUnixSec: I64 }` — Configuration options for `AcmeClient.New`.
-- `pub fun AcmeClientOptions.Default() -> AcmeClientOptions` — Returns secure default ACME client options (`https://` enforced, TLS verification enabled).
+```toml
+[dependencies]
+"lin-community/acme" = ">=0.3.4"
+```
 
+## Public API Summary
+
+- **Types & Config**: `AcmeErrorKind`, `AcmeError`, `AcmeLimits`, `AcmeDirectory`, `AcmeAccountKey` (`GenerateEd25519`), `AcmeOrder`, `AcmeChallengeType` (`Http01`, `Dns01`), `ChallengeHook`, `AcmeClientOptions`, `AcmeCertificate`, `AcmeClient` (`New`, `RequestCertificate`, `Close`).
+- **Sans-IO & Cert Helpers**: `ComputeKeyAuthorization`, `ComputeDns01Txt`, `NeedsRenewalAt(notAfterSec, notBeforeSec, nowSec, renewRatio)`.
+
+## Quick Start
+
+```lin
+import acme
+
+let accountKey = try acme.AcmeAccountKey.GenerateEd25519()
+var client = try acme.AcmeClient.New("https://acme.example/directory", accountKey, acme.AcmeClientOptions{
+	contact: ["mailto:ops@example.com"]
+	termsOfServiceAgreed: true
+})
+defer { client.Close() }
+// client.RequestCertificate(["app.example.com"], hook)
+```
+
+## Benchmarks (`Lin 0.22.0`, `--opt speed`, `aarch64-macos`)
+
+- `BenchComputeDns01Txt`: `290.3 ns` (`48 B/op`, `1 alloc/op`)
+- `BenchParseCertChain`: `24.7 us` (`11.2 KB/op`, `70 allocs/op`)
+- `BenchBuildAcmeJws`: `210.1 us` (`0 B/op`, `0 allocs/op`)
+- `BenchBuildCsrDer`: `212.3 us` (`1.1 KB/op`, `18 allocs/op`)
+
+## Honest Limitations
+
+- Supports `HTTP-01` and `DNS-01` hooks only (`TLS-ALPN-01` not yet implemented).
+- Cloud DNS provider SDKs are intentionally out of scope (inject via `ChallengeHook`).
+- `NeedsRenewalAt` relies on the caller's injected clock; leave margin for local clock skew.
