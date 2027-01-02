@@ -1,12 +1,12 @@
 //! Target-gated (`BuildTarget.HAS_NET`) RFC 8555 ACME v2 HTTP/HTTPS client driver.
 //!
 //! All `ChallengeHook` (`present`/`cleanup`) callbacks and network requests execute
-//! strictly OUTSIDE the internal `Channel[Bool]` state lock (P8 / C4).
+//! strictly OUTSIDE the internal `Mutex[AcmeMutableState]` lock (P8 / C4).
 
 @file:When(BuildTarget.HAS_NET)
 
 import grove.err
-import grove.http as gh // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-058
+import grove.http
 import std.time
 
 struct AcmeMutableState {
@@ -25,11 +25,11 @@ pub struct AcmeClient {
 	accountKey: AcmeAccountKey
 	thumbprint: String
 	opts: AcmeClientOptions
-	httpClient: gh.Client
-	lock: Channel[Bool]
-	state: ^AcmeMutableState
+	httpClient: http.Client
+	state: Mutex[AcmeMutableState]
 }
 
+@Cold
 fun MapGroveError(e: err.GroveError) -> AcmeError {
 	match e.kind {
 		.LimitExceeded => AcmeError.New(.LimitExceeded, e.message)
@@ -66,7 +66,7 @@ def AcmeClient {
 			.Ok(t) => t
 			.Err(e) => return .Err(e)
 		}
-		let httpOpts = gh.ClientOptions{
+		let httpOpts = http.ClientOptions{
 			userAgent: opts.userAgent
 			connectTimeoutMs: opts.connectTimeoutMs
 			ioTimeoutMs: opts.ioTimeoutMs
@@ -76,26 +76,19 @@ def AcmeClient {
 			maxRetries: 0
 			customRootCasPem: opts.customRootCasPem
 			insecureSkipVerify: opts.insecureSkipVerify
-			pool: gh.PoolOptions{ enabled: false }
+			pool: http.PoolOptions{ enabled: false }
 		}
-		let hc = match gh.Client.New(httpOpts) {
+		let hc = match http.Client.New(httpOpts) {
 			.Ok(c) => c
 			.Err(e) => return .Err(MapGroveError(e))
 		}
-		let lock: Channel[Bool] = Channel[Bool].New(1)
-		match lock <- true {
-			.Ok(_) => {}
-			.Err(_) => {}
-		}
-		let st = box AcmeMutableState{}
 		.Ok(AcmeClient{
 			directoryUrl: directoryUrl
 			accountKey: accountKey
 			thumbprint: thumbprint
 			opts: opts
 			httpClient: hc
-			lock: lock
-			state: st
+			state: Mutex[AcmeMutableState].New(AcmeMutableState{})
 		})
 	}
 
@@ -106,18 +99,12 @@ def AcmeClient {
 
 	/// Returns the cached account URL (`kid`), or `""` before `EnsureAccount` completes.
 	pub fun AccountUrl(self) -> String {
-		self.AcquireLock()
-		let url = (*self.state).accountUrl
-		self.ReleaseLock()
-		url
+		self.state.With((st: ^AcmeMutableState) => (*st).accountUrl)
 	}
 
 	/// Returns the cached ACME directory metadata (empty fields if not yet fetched).
 	pub fun Directory(self) -> AcmeDirectory {
-		self.AcquireLock()
-		let dir = (*self.state).directory
-		self.ReleaseLock()
-		dir
+		self.state.With((st: ^AcmeMutableState) => (*st).directory)
 	}
 
 	/// Closes idle HTTP resources held by this client.
@@ -125,26 +112,15 @@ def AcmeClient {
 		self.httpClient.CloseIdleConnections()
 	}
 
-	fun AcquireLock(self) {
-		_ = <-self.lock
-	}
-
-	fun ReleaseLock(self) {
-		match self.lock <- true {
-			.Ok(_) => {}
-			.Err(_) => {}
-		}
-	}
-
-	fun SaveNonce(self, resp: gh.Response) {
+	fun SaveNonce(self, resp: http.Response) {
 		match resp.Header("Replay-Nonce") {
 			.Some(n) => {
 				if let .Ok(_) = ValidateReplayNonce(n) {
-					self.AcquireLock()
-					if (*self.state).nonces.Len() < 16 {
-						(*self.state).nonces.Push(n)
-					}
-					self.ReleaseLock()
+					self.state.With((st: ^AcmeMutableState) => {
+						if (*st).nonces.Len() < 16 {
+							(*st).nonces.Push(n)
+						}
+					})
 				}
 			}
 			.None => {}
@@ -152,21 +128,19 @@ def AcmeClient {
 	}
 
 	fun PopCachedNonce(self) -> String {
-		self.AcquireLock()
-		var out = ""
-		if (*self.state).nonces.Len() > 0 {
-			match (*self.state).nonces.Pop() {
-				.Some(n) => {
-					out = n
+		self.state.With((st: ^AcmeMutableState) => {
+			if (*st).nonces.Len() > 0 {
+				match (*st).nonces.Pop() {
+					.Some(n) => n
+					.None => ""
 				}
-				.None => {}
+			} else {
+				""
 			}
-		}
-		self.ReleaseLock()
-		out
+		})
 	}
 
-	fun CheckResponseSize(self, resp: gh.Response) -> Unit ! AcmeError {
+	fun CheckResponseSize(self, resp: http.Response) -> Unit ! AcmeError {
 		if resp.body.Len() > self.opts.limits.maxResponseBytes {
 			return .Err(AcmeError.New(.LimitExceeded, "ACME response exceeds maxResponseBytes"))
 		}
@@ -174,11 +148,14 @@ def AcmeClient {
 	}
 
 	fun EnsureDirectory(self) -> AcmeDirectory ! AcmeError {
-		self.AcquireLock()
-		let loaded = (*self.state).loadedDirectory
-		let cached = (*self.state).directory
-		self.ReleaseLock()
-		if loaded {
+		let cachedOpt: ?AcmeDirectory = self.state.With((st: ^AcmeMutableState) => {
+			if (*st).loadedDirectory {
+				.Some((*st).directory)
+			} else {
+				.None
+			}
+		})
+		if let .Some(cached) = cachedOpt {
 			return .Ok(cached)
 		}
 		// Network I/O strictly outside lock.
@@ -201,10 +178,10 @@ def AcmeClient {
 			.Ok(d) => d
 			.Err(e) => return .Err(e)
 		}
-		self.AcquireLock()
-		(*self.state).directory = dir
-		(*self.state).loadedDirectory = true
-		self.ReleaseLock()
+		self.state.With((st: ^AcmeMutableState) => {
+			(*st).directory = dir
+			(*st).loadedDirectory = true
+		})
 		.Ok(dir)
 	}
 
@@ -247,7 +224,7 @@ def AcmeClient {
 		useJwk: Bool,
 		kid: String,
 		accept: String,
-	) -> gh.Response ! AcmeError {
+	) -> http.Response ! AcmeError {
 		match ValidateAcmeUrl(url, self.opts.allowLoopbackHttp) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(e)
@@ -300,18 +277,21 @@ def AcmeClient {
 	///
 	/// Uses `jwk` (never `kid`) for the `newAccount` JWS per RFC 8555 §6.2.
 	pub fun EnsureAccount(var self) -> AcmeAccount ! AcmeError {
-		self.AcquireLock()
-		let existingUrl = (*self.state).accountUrl
-		let existingStatus = (*self.state).accountStatus
-		let existingOrders = (*self.state).accountOrdersUrl
-		self.ReleaseLock()
-		if existingUrl.Len() > 0 {
-			return .Ok(AcmeAccount{
-				url: existingUrl
-				status: existingStatus
-				contact: self.opts.contact
-				ordersUrl: existingOrders
-			})
+		let contact = self.opts.contact
+		let existingOpt: ?AcmeAccount = self.state.With((st: ^AcmeMutableState) => {
+			if (*st).accountUrl.Len() > 0 {
+				.Some(AcmeAccount{
+					url: (*st).accountUrl
+					status: (*st).accountStatus
+					contact: contact
+					ordersUrl: (*st).accountOrdersUrl
+				})
+			} else {
+				.None
+			}
+		})
+		if let .Some(existing) = existingOpt {
+			return .Ok(existing)
 		}
 		let dir = match self.EnsureDirectory() {
 			.Ok(d) => d
@@ -345,11 +325,11 @@ def AcmeClient {
 			}
 			.Err(_) => {}
 		}
-		self.AcquireLock()
-		(*self.state).accountUrl = acctUrl
-		(*self.state).accountStatus = status
-		(*self.state).accountOrdersUrl = ordersUrl
-		self.ReleaseLock()
+		self.state.With((st: ^AcmeMutableState) => {
+			(*st).accountUrl = acctUrl
+			(*st).accountStatus = status
+			(*st).accountOrdersUrl = ordersUrl
+		})
 		.Ok(AcmeAccount{
 			url: acctUrl
 			status: status

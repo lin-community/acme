@@ -1,6 +1,6 @@
 [package]
 name = "acme"
-version = "0.3.3"
+version = "0.3.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin RFC 8555 ACME v2 client with Sans-IO state machine, EdDSA/ES256 JWS strict jwk/kid switching, pluggable HTTP-01/DNS-01 hooks, CSR finalization, certificate chain validation, and deterministic renewal checks."

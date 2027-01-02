@@ -10,7 +10,7 @@ Pure-Lin RFC 8555 ACME v2 client built on a Sans-IO protocol core and a `grove.h
 - **Account Keys (`EdDSA` / `ES256`)**: Native Ed25519 account key signing via `std.crypto` (`Ed25519KeyPair`, zero external `crypto` package dependency) and callback-backed P-256 (`ES256`) signing with RFC 7638 canonical JWK thumbprints.
 - **Strict JWS Switching**: Automatically emits `jwk` (never `kid`) on registration (`newAccount`) and `kid` (never `jwk`) on subsequent requests, including POST-as-GET empty payloads.
 - **Replay-Nonce & `badNonce` Recovery**: Caches `Replay-Nonce` headers, refreshes via `HEAD newNonce`, and retries `urn:ietf:params:acme:error:badNonce` up to `maxNonceRetries` (hard-capped at `3`).
-- **Pluggable `HTTP-01` / `DNS-01` Hooks (P8 Lock-Free)**: `ChallengeHook.present` and `ChallengeHook.cleanup` are always invoked strictly outside the internal `Channel[Bool]` state lock, and cleanup runs on both success and failure paths.
+- **Pluggable `HTTP-01` / `DNS-01` Hooks (P8 Lock-Free)**: `ChallengeHook.present` and `ChallengeHook.cleanup` are always invoked strictly outside the internal `Mutex[AcmeMutableState]` lock, and cleanup runs on both success and failure paths.
 - **CSR & Certificate Chain Validation**: Reuses `lin-community/asn1` (`BuildCsrDer`, `ParseCertificateChainPem`, `ParseX509Summary`) and `lin-community/tls` (`MatchDnsName`) to verify leaf SANs and validity timestamps.
 - **Deterministic Renewal Check**: `NeedsRenewalAt(notAfterSec, notBeforeSec, nowSec, renewRatio)` provides clock-injected renewal decisions.
 
@@ -24,7 +24,7 @@ Add `acme` to your `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/acme" = "0.3.2"
+"lin-community/acme" = ">=0.3.4"
 ```
 
 ## Quick Start
@@ -88,22 +88,21 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `--opt speed`, `0 unsafe`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `0 unsafe`):
 
-| Benchmark | v0.3.1 Baseline | v0.3.2 Optimized | Speedup | B/op | allocs/op | Notes |
+| Benchmark | v0.3.3 Pre-Opt | v0.3.4 Optimized | Delta | B/op | allocs/op | Notes |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `BenchParseCertChain` | 72.7 us | **25.0 us** | **2.91×** | 11.1 KB | 70 | 2-cert PEM decode + strict DER X.509 v3 & SAN check (`asn1 0.1.5`, `212 -> 70a`) |
-| `BenchBuildCsrDer` | 263.8 us | **198.6 us** | **1.33×** | 527 B | 5 | stack 44B SPKI + `asn1 0.1.5` CSR + Ed25519 sign (`89 -> 5a`) |
-| `BenchBuildAcmeJws` | 233.9 us | **200.1 us** | **1.17×** | 840 B | 4 | stack 512B signing input + direct JWS assembly + Ed25519 sign (`8 -> 4a`) |
-| `BenchComputeDns01Txt` | 326.6 ns | **281.9 ns** | **1.16×** | 48 B | 1 | `std.hash.Sha256` + unpadded Base64URL |
+| `BenchParseCertChain` | 25.6 us | **24.7 us** | **-3.7%** | 11.2 KB | 70 | 2-cert PEM decode + strict DER X.509 v3 & SAN check (`tls 0.5.4`) |
+| `BenchBuildCsrDer` | 212.2 us | **212.3 us** | **0.0%** | 1.1 KB | 18 | stack 44B SPKI + `asn1` CSR + Ed25519 sign |
+| `BenchBuildAcmeJws` | 210.9 us | **210.1 us** | **-0.4%** | 0 B | 0 | stack 512B signing input + direct JWS assembly + Ed25519 sign |
+| `BenchComputeDns01Txt` | 295.3 ns | **290.3 ns** | **-1.7%** | 48 B | 1 | `std.hash.Sha256` + unpadded Base64URL |
 
 ## Known Limitations
 
 - `NeedsRenewalAt` relies on the caller's clock; leave safety margin for local clock skew (`notAfterSec <= notBeforeSec` always returns `true`).
 - Only `HTTP-01` and `DNS-01` challenge hooks are supported (`TLS-ALPN-01` is not yet implemented).
 - Cloud provider DNS SDK integrations are intentionally out of scope; inject them through `ChallengeHook`.
-- `src/client.lin` aliases `import grove.http as gh` to avoid transitive `std.http` module-name ambiguity with `tls`.
-- `0.3.0` migrates `EdDSA` signing from the legacy external `crypto` package to `std.crypto` (`Ed25519KeyPair`), uses zero-copy DNS-01/JWK/JWS assembly with RFC 8410 Ed25519 SPKI prefix and direct JSON payload builders, and aligns with `tls >=0.5.0` and `grove >=0.7.0` (`features = ["http"]`).
+- `0.3.4` replaces the internal `Channel[Bool]` state lock with `Mutex[AcmeMutableState]`, removes the legacy `#ISSUE-058` `grove.http` import alias workaround (verified fixed on Lin `0.22.0`), and updates lockfile dependencies (`grove 0.9.0`, `jwt 0.4.5`, `tls 0.5.4`, `pqc 0.2.6`).
 
 ## License
 

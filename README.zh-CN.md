@@ -10,7 +10,7 @@
 - **账户密钥（`EdDSA` / `ES256`）**：原生使用标准库 `std.crypto`（`Ed25519KeyPair`，已移除外部 `crypto` 包依赖），并支持外部回调式 P-256（`ES256`）签名与 RFC 7638 规范 JWK 指纹计算。
 - **严格 `jwk` / `kid` JWS 切换**：`newAccount` 注册请求强制使用 `jwk`（禁带 `kid`），后续请求强制使用 `kid`（禁带 `jwk`），并支持 POST-as-GET 空载荷签名。
 - **`Replay-Nonce` 管理与 `badNonce` 自动重试**：自动缓存响应头 `Replay-Nonce`，缺失时通过 `HEAD newNonce` 刷新，遇到 `urn:ietf:params:acme:error:badNonce` 最多重试 3 次。
-- **可插拔 `HTTP-01` / `DNS-01` 钩子（P8 锁外回调）**：`ChallengeHook.present` 与 `ChallengeHook.cleanup` 严格在 `Channel[Bool]` 状态锁之外调用，且成功与失败路径均保证执行清理回调。
+- **可插拔 `HTTP-01` / `DNS-01` 钩子（P8 锁外回调）**：`ChallengeHook.present` 与 `ChallengeHook.cleanup` 严格在 `Mutex[AcmeMutableState]` 锁之外调用，且成功与失败路径均保证执行清理回调。
 - **CSR 生成与证书链校验**：复用 `lin-community/asn1`（`BuildCsrDer`、`ParseCertificateChainPem`、`ParseX509Summary`）与 `lin-community/tls`（`MatchDnsName`），校验证书有效期与 SAN 域名/IP 匹配。
 - **确定性续期判断**：提供纯函数 `NeedsRenewalAt(notAfterSec, notBeforeSec, nowSec, renewRatio)`，避免测试与调度依赖真实系统时间。
 
@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-"lin-community/acme" = "0.3.2"
+"lin-community/acme" = ">=0.3.4"
 ```
 
 ## 快速开始
@@ -88,22 +88,21 @@ fun RequestTlsCert() -> acme.AcmeCertificate ! acme.AcmeError {
 
 ## 性能基准（Performance Baselines）
 
-以下为 Apple Silicon（`aarch64-macos`、`Lin 0.22.0-rc.1`、`--opt speed`、零 `unsafe`）下执行 `lin bench . --samples 5 --time 200ms` 的前后对比：
+以下为 Apple Silicon（`aarch64-macos`、`Lin 0.22.0`、`--opt speed`、零 `unsafe`）下执行 `lin bench --opt speed --time 100ms --samples 3 .` 的实测结果：
 
-| 基准用例 | v0.3.1 基线 | v0.3.2 优化后 | 加速比 | B/op | allocs/op | 说明 |
+| 基准用例 | v0.3.3 优化前 | v0.3.4 优化后 | 变化 | B/op | allocs/op | 说明 |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `BenchParseCertChain` | 72.7 us | **25.0 us** | **2.91×** | 11.1 KB | 70 | 双证书 PEM 解码 + 严格 DER X.509 v3 与 SAN 校验（`asn1 0.1.5`，`212 -> 70a`） |
-| `BenchBuildCsrDer` | 263.8 us | **198.6 us** | **1.33×** | 527 B | 5 | 栈上 44B SPKI + `asn1 0.1.5` CSR + Ed25519 签名（`89 -> 5a`） |
-| `BenchBuildAcmeJws` | 233.9 us | **200.1 us** | **1.17×** | 840 B | 4 | 栈上 512B 签名缓冲 + 直接 JWS 组装 + Ed25519 签名（`8 -> 4a`） |
-| `BenchComputeDns01Txt` | 326.6 ns | **281.9 ns** | **1.16×** | 48 B | 1 | `std.hash.Sha256` + 无填充 Base64URL |
+| `BenchParseCertChain` | 25.6 us | **24.7 us** | **-3.7%** | 11.2 KB | 70 | 双证书 PEM 解码 + 严格 DER X.509 v3 与 SAN 校验（`tls 0.5.4`） |
+| `BenchBuildCsrDer` | 212.2 us | **212.3 us** | **0.0%** | 1.1 KB | 18 | 栈上 44B SPKI + `asn1` CSR + Ed25519 签名 |
+| `BenchBuildAcmeJws` | 210.9 us | **210.1 us** | **-0.4%** | 0 B | 0 | 栈上 512B 签名缓冲 + 直接 JWS 组装 + Ed25519 签名 |
+| `BenchComputeDns01Txt` | 295.3 ns | **290.3 ns** | **-1.7%** | 48 B | 1 | `std.hash.Sha256` + 无填充 Base64URL |
 
 ## 已知限制（Known Limitations）
 
 - `NeedsRenewalAt` 依赖调用方传入的时钟，建议预留本地时钟偏移安全余量（当 `notAfterSec <= notBeforeSec` 时直接返回 `true`）。
 - 仅支持 `HTTP-01` 与 `DNS-01` 钩子，暂不包含 `TLS-ALPN-01`。
 - 未内置云厂商私有 DNS SDK，需通过 `ChallengeHook` 自行注入。
-- `src/client.lin` 使用 `import grove.http as gh` 别名避免与 `tls` 传递依赖 `std.http` 的模块名冲突。
-- `0.3.0` 已将 `EdDSA` 签名从外部 `crypto` 包迁移至标准库 `std.crypto`（`Ed25519KeyPair`），完成 DNS-01/JWK/JWS 零拷贝组装、RFC 8410 Ed25519 SPKI 前缀与直接 JSON 载荷构建，并对齐 `tls >=0.5.0` 与 `grove >=0.7.0`（`features = ["http"]`）。
+- `0.3.4` 将内部 `Channel[Bool]` 状态锁替换为标准 `Mutex[AcmeMutableState]`，移除了 Lin `0.22.0` 已修复的 `#ISSUE-058` `grove.http` 导入别名绕过，并更新锁文件依赖（`grove 0.9.0`、`jwt 0.4.5`、`tls 0.5.4`、`pqc 0.2.6`）。
 
 ## 开源协议
 
